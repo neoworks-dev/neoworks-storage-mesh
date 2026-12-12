@@ -20,6 +20,12 @@
 //! { "version": 1, "coordinators": [{ "key": "5c0f…", "url": "https://…" }] }
 //! ```
 //!
+//! A coordinator list changes when coordinators join or leave: every command
+//! with a coordinator asks for the changes after the version it holds, checks
+//! that most of the coordinators before each one signed it, and keeps those in
+//! `mesh-coordinators.json` (`--kept-coordinators`), so `coordinators.json`
+//! never has to be replaced by hand.
+//!
 //! The newest node list accepted from a coordinator is kept in
 //! `mesh-node-list.json` (`--kept-node-list`). An older one is refused, and
 //! while the coordinator cannot be reached, the kept one is used.
@@ -44,6 +50,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use mesh_client::chunk_registration::{register, take_new_locations};
+use mesh_client::coordinator_list;
 use mesh_client::index::unix_now;
 use mesh_client::{
     AUDIT_DEADLINE, ChunkRepair, DedupKey, Manifest, NodeClient, NodeList, PieceHealth,
@@ -170,6 +177,10 @@ struct NodeListArguments {
     /// refuse older ones and to use while the coordinator is down.
     #[arg(long, default_value = "mesh-node-list.json")]
     kept_node_list: PathBuf,
+    /// Where the changes to the coordinator list taken from coordinators are
+    /// kept, on top of the list `--coordinators` names.
+    #[arg(long, default_value = "mesh-coordinators.json")]
+    kept_coordinators: PathBuf,
 }
 
 /// Where the nodes to choose from come from: a file, or a coordinator.
@@ -272,6 +283,7 @@ async fn load_node_list(
     if let Some(path) = &source.nodes {
         return NodeList::read(path).with_context(|| format!("reading {}", path.display()));
     }
+    take_in_coordinator_changes(client, arguments).await?;
     // clap requires either `--nodes` or both coordinator options.
     let Some((coordinator, coordinators)) = coordinator_of(arguments)? else {
         anyhow::bail!("give --nodes, or --coordinator with --coordinators");
@@ -334,8 +346,21 @@ async fn put(client: &NodeClient, arguments: &PutArguments) -> anyhow::Result<()
     register_for_repair(client, &arguments.nodes, &manifest, lease).await
 }
 
-/// The coordinator list in the file `--coordinators` names, if it names one.
+/// The newest coordinator list the file `--coordinators` names leads to
+/// through the changes kept so far, if it names one.
 fn read_coordinator_list(arguments: &NodeListArguments) -> anyhow::Result<Option<CoordinatorList>> {
+    let Some(starting) = read_starting_coordinator_list(arguments)? else {
+        return Ok(None);
+    };
+    let newest = coordinator_list::read_newest(&starting, &arguments.kept_coordinators)
+        .with_context(|| format!("reading {}", arguments.kept_coordinators.display()))?;
+    Ok(Some(newest))
+}
+
+/// The coordinator list in the file `--coordinators` names, if it names one.
+fn read_starting_coordinator_list(
+    arguments: &NodeListArguments,
+) -> anyhow::Result<Option<CoordinatorList>> {
     let Some(path) = &arguments.source.coordinators else {
         return Ok(None);
     };
@@ -343,6 +368,46 @@ fn read_coordinator_list(arguments: &NodeListArguments) -> anyhow::Result<Option
     let coordinators =
         serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))?;
     Ok(Some(coordinators))
+}
+
+/// Asks the coordinator the arguments name for changes to the coordinator
+/// list and keeps those that check out, so that everything after this checks
+/// against the newest list. A coordinator that does not answer is no reason
+/// to stop: the list known so far stays.
+async fn take_in_coordinator_changes(
+    client: &NodeClient,
+    arguments: &NodeListArguments,
+) -> anyhow::Result<()> {
+    let (Some(coordinator), Some(starting)) = (
+        &arguments.source.coordinator,
+        read_starting_coordinator_list(arguments)?,
+    ) else {
+        return Ok(());
+    };
+    let kept_path = &arguments.kept_coordinators;
+    let before = coordinator_list::read_newest(&starting, kept_path)
+        .with_context(|| format!("reading {}", kept_path.display()))?;
+    let updated = coordinator_list::update(client, coordinator, &starting, kept_path)
+        .await
+        .with_context(|| {
+            format!(
+                "keeping coordinator list changes in {}",
+                kept_path.display()
+            )
+        })?;
+    if updated.list.version > before.version {
+        println!(
+            "the coordinator list moved from version {} to {}",
+            before.version, updated.list.version
+        );
+    }
+    if let Some(problem) = updated.problem {
+        eprintln!(
+            "the coordinator list stays at version {}: {problem}",
+            updated.list.version
+        );
+    }
+    Ok(())
 }
 
 /// Registers `manifest` for repair until `lease` from now with the

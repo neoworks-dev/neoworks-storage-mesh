@@ -110,6 +110,14 @@ target/release/mesh get photo.manifest.json photo-again.jpg \
   --coordinator http://127.0.0.1:7000 --coordinators coordinators.json
 ```
 
+When coordinators join or leave, nobody has to hand out a new
+`coordinators.json`. A new version of the list is signed by more than half of
+the coordinators on the one before, each running `mesh-coordinator sign-list`,
+and given to every coordinator with `add-list-change` (see the top of
+`crates/mesh-coordinator/src/main.rs`). Every `mesh` command with
+`--coordinator` asks for the changes since the version it holds, checks each
+one against the list before it, and keeps those in `mesh-coordinators.json`.
+
 The manifest names nodes by id, so every command, `get` too, looks up where
 the nodes are now in the node list. Instead of a coordinator, `--nodes
 nodes.json` takes a list you write, as `mesh_client::NodeList` describes, with

@@ -6,14 +6,17 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_core::NodeId;
 use mesh_core::earnings::{OPERATOR_ROUTE, OperatorClaim};
-use mesh_core::node_list::{CoordinatorList, NodeRecord};
+use mesh_core::node_list::{
+    COORDINATOR_LIST_ROUTE, CoordinatorList, CoordinatorListChanges, CoordinatorListQuery,
+    NodeRecord,
+};
 use mesh_core::prices::PRICES_ROUTE;
 use mesh_core::protocol::{NODE_LIST_ROUTE, REGISTER_ROUTE};
 use mesh_core::signed::{Signed, SigningKey};
@@ -25,6 +28,7 @@ use crate::chunk_routes;
 use crate::clock::unix_now;
 use crate::earnings::{Earnings, Linked};
 use crate::gateway;
+use crate::list_history::ListHistory;
 use crate::mailbox_key_routes;
 use crate::mailbox_keys::MailboxKeys;
 use crate::price_book::LatestPrices;
@@ -47,6 +51,8 @@ pub struct Coordinator {
     /// only the chunks it is a keeper of.
     pub chunk_owners: Option<Arc<CoordinatorList>>,
     pub failed_sign_ins: Arc<Mutex<FailedSignIns>>,
+    /// The changes to the coordinator list that clients ask for.
+    pub list_history: Arc<ListHistory>,
     pub mailbox_keys: Arc<MailboxKeys>,
     pub tokens: Arc<TokenIssuer>,
     /// The coordinator's key, which signs token keys and mailbox keys.
@@ -71,6 +77,7 @@ pub fn router(coordinator: Coordinator) -> Router {
         .route(REGISTER_ROUTE, post(register))
         .route(OPERATOR_ROUTE, post(claim_operator))
         .route(NODE_LIST_ROUTE, get(node_list))
+        .route(COORDINATOR_LIST_ROUTE, get(coordinator_list_changes))
         .route(PRICES_ROUTE, get(prices))
         .merge(sign_in_routes::routes())
         .merge(token_routes::routes())
@@ -180,6 +187,18 @@ async fn node_list(State(coordinator): State<Coordinator>) -> Response {
             "no node list published yet",
         )
             .into_response(),
+    }
+}
+
+/// `GET /coordinator-list?since=N`: every change to the coordinator list
+/// after version `N`, oldest first.
+async fn coordinator_list_changes(
+    State(coordinator): State<Coordinator>,
+    Query(query): Query<CoordinatorListQuery>,
+) -> Response {
+    match coordinator.list_history.changes_since(query.since).await {
+        Ok(changes) => Json(CoordinatorListChanges { changes }).into_response(),
+        Err(error) => internal_error(error),
     }
 }
 

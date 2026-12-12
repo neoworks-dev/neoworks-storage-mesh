@@ -9,7 +9,8 @@
 //! and bandwidth, and the loss rate; once a day it works out what
 //! storage costs on each class of nodes from that snapshot and signs the
 //! prices too. Clients download the snapshot whole and check its signature
-//! against the coordinator keys they start with.
+//! against the coordinator keys they start with, and ask for the changes to
+//! that list of coordinators since the version they hold ([`list_history`]).
 //!
 //! Clients register their chunks here, by piece ids and nodes and without
 //! keys, and the coordinator rebuilds the pieces of nodes that go down onto
@@ -40,6 +41,7 @@ mod coordinator_key;
 mod earnings;
 mod expiry_warnings;
 mod gateway;
+mod list_history;
 mod locate;
 mod mailbox_key_routes;
 mod mailbox_keys;
@@ -58,6 +60,7 @@ mod token_issuer;
 mod token_routes;
 
 pub use coordinator_key::CoordinatorKeyError;
+pub use list_history::{AddChangeError, SignListError};
 pub use settings::CoordinatorSettings;
 
 use std::collections::HashMap;
@@ -67,8 +70,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_client::NodeClient;
-use mesh_core::node_list::CoordinatorKey;
-use mesh_core::signed::SigningKey;
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList};
+use mesh_core::signed::{MultiSigned, SigningKey};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 
@@ -78,6 +81,7 @@ use crate::audits::Auditor;
 use crate::chunk_book::ChunkBook;
 use crate::earnings::Earnings;
 use crate::expiry_warnings::ExpiryWarnings;
+use crate::list_history::ListHistory;
 use crate::locate::Locator;
 use crate::mailbox_keys::MailboxKeys;
 use crate::measurements::Measurements;
@@ -108,6 +112,7 @@ const GATEWAY_TIMEOUT: Duration = Duration::from_secs(60);
 /// <data>/accounts.sqlite3      what checking a sign-in needs
 /// <data>/mailbox_keys.sqlite3  mailbox public keys by email
 /// <data>/tokens.sqlite3        token keys, issued counts, spent tokens
+/// <data>/list_changes.sqlite3  changes to the coordinator list
 /// <data>/warnings.sqlite3      expiry warnings sent
 /// <data>/outbox/               warning emails for the mail tool to send
 /// ```
@@ -121,6 +126,7 @@ pub struct CoordinatorData {
     accounts: Accounts,
     mailbox_keys: MailboxKeys,
     tokens: TokenIssuer,
+    list_history: ListHistory,
     warnings: ExpiryWarnings,
     key: SigningKey,
 }
@@ -160,6 +166,7 @@ impl CoordinatorData {
             accounts: Accounts::open(directory, fake_salt_key)?,
             mailbox_keys: MailboxKeys::open(directory, fake_mailbox_key_secret)?,
             tokens: TokenIssuer::open(directory)?,
+            list_history: ListHistory::open(directory)?,
             warnings: ExpiryWarnings::open(directory).map_err(OpenError::Warnings)?,
             key,
         })
@@ -168,6 +175,29 @@ impl CoordinatorData {
     /// The public key clients check snapshots against.
     pub fn public_key(&self) -> CoordinatorKey {
         CoordinatorKey(self.key.verifying_key().to_bytes())
+    }
+
+    /// `list` signed with this coordinator's key, added to the signatures
+    /// `earlier` already holds for it. Each coordinator's operator does this
+    /// in turn, and the last hands the result to every coordinator with
+    /// [`CoordinatorData::add_list_change`].
+    pub fn sign_list_change(
+        &self,
+        list: CoordinatorList,
+        earlier: Option<MultiSigned<CoordinatorList>>,
+    ) -> Result<MultiSigned<CoordinatorList>, SignListError> {
+        list_history::add_signature(&self.key, list, earlier)
+    }
+
+    /// Starts serving `change` to clients, once it checks out against the
+    /// newest list held: the one before it, or `starting`, the list clients
+    /// start with, while this coordinator holds no change yet.
+    pub async fn add_list_change(
+        &self,
+        change: &MultiSigned<CoordinatorList>,
+        starting: Option<&CoordinatorList>,
+    ) -> Result<(), AddChangeError> {
+        self.list_history.add(change, starting).await
     }
 
     /// Adds `tokens` to the paid balance of the account `email` and returns
@@ -235,6 +265,7 @@ pub async fn serve(
         chunks,
         chunk_owners,
         failed_sign_ins: Arc::new(Mutex::new(FailedSignIns::new())),
+        list_history: Arc::new(data.list_history),
         mailbox_keys: Arc::new(data.mailbox_keys),
         tokens: tokens.clone(),
         key: data.key.clone(),

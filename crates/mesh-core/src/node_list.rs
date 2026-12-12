@@ -10,7 +10,10 @@
 //! Which coordinators to trust is a [`CoordinatorList`] the client starts
 //! with. It is versioned and each new version is signed by more than half of
 //! the coordinators of the last one, so coordinators can be added without a
-//! protocol change and no single key can take the list over.
+//! protocol change and no single key can take the list over. Coordinators
+//! serve the changes ([`CoordinatorListChanges`]), and a client takes them
+//! one by one with [`CoordinatorList::follow`], so it needs no new
+//! `coordinators.json` when the set of coordinators moves.
 
 use std::collections::HashSet;
 
@@ -157,6 +160,40 @@ impl SignedBody for CoordinatorList {
     const CONTEXT: &'static str = "neoworks-mesh coordinator list v1";
 }
 
+/// The route a coordinator serves [`CoordinatorListChanges`] on. `GET
+/// /coordinator-list?since=N` answers with every change to a version above
+/// `N`; without `since`, with every change it holds.
+pub const COORDINATOR_LIST_ROUTE: &str = "/coordinator-list";
+
+/// The query of [`COORDINATOR_LIST_ROUTE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CoordinatorListQuery {
+    /// The version of the list the client holds; every change after it is
+    /// served. Zero when not given, which is every change there is.
+    #[serde(default)]
+    pub since: u64,
+}
+
+/// The changes to the coordinator list after a version a client names, oldest
+/// first. Each is signed by most of the coordinators on the list before it,
+/// so the last one is the newest list.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CoordinatorListChanges {
+    pub changes: Vec<MultiSigned<CoordinatorList>>,
+}
+
+/// Where [`CoordinatorList::follow`] got to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FollowedChanges {
+    /// The newest list every change up to it checked out for.
+    pub list: CoordinatorList,
+    /// The changes that were taken, oldest first.
+    pub taken: Vec<MultiSigned<CoordinatorList>>,
+    /// Why the first change that was not taken was refused. Later ones are
+    /// not looked at, since each is signed by the list before it.
+    pub refused: Option<TrustError>,
+}
+
 /// A snapshot or coordinator list that is not to be trusted.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TrustError {
@@ -209,6 +246,38 @@ impl CoordinatorList {
             return Err(TrustError::TooFewSignatures { signed, needed });
         }
         Ok(next.body.clone())
+    }
+
+    /// Takes `changes` one after the other, each checked with
+    /// [`CoordinatorList::successor`] against the list before it. A change to
+    /// a version this list or an earlier change already reached is skipped,
+    /// so a client that kept the changes it took can offer them again.
+    ///
+    /// It stops at the first change that does not check out and keeps what it
+    /// reached before, since whoever served the changes may be a coordinator
+    /// that only lags or lies about the last one.
+    pub fn follow(&self, changes: &[MultiSigned<CoordinatorList>]) -> FollowedChanges {
+        let mut followed = FollowedChanges {
+            list: self.clone(),
+            taken: Vec::new(),
+            refused: None,
+        };
+        for change in changes {
+            if change.body.version <= followed.list.version {
+                continue;
+            }
+            match followed.list.successor(change) {
+                Ok(next) => {
+                    followed.list = next;
+                    followed.taken.push(change.clone());
+                }
+                Err(error) => {
+                    followed.refused = Some(error);
+                    break;
+                }
+            }
+        }
+        followed
     }
 
     /// How many of the coordinators on this list make a majority. A key
@@ -405,6 +474,69 @@ mod tests {
                 current: 1
             })
         );
+    }
+
+    #[test]
+    fn changes_are_followed_one_after_the_other() {
+        let keys = [key(10), key(11), key(12)];
+        let start = list_of(&[&keys[0]]);
+        let second = version(list_of(&[&keys[0], &keys[1]]), 2);
+        let third = version(list_of(&[&keys[0], &keys[1], &keys[2]]), 3);
+        // The second change is signed by the first list's only coordinator,
+        // the third by a majority of the second's two.
+        let changes = [
+            MultiSigned::sign(&[&keys[0]], second),
+            MultiSigned::sign(&[&keys[0], &keys[1]], third.clone()),
+        ];
+
+        let followed = start.follow(&changes);
+
+        assert_eq!(followed.list, third);
+        assert_eq!(followed.taken, changes);
+        assert_eq!(followed.refused, None);
+    }
+
+    #[test]
+    fn following_stops_at_a_change_the_list_before_it_did_not_sign() {
+        let keys = [key(10), key(11), key(12)];
+        let start = list_of(&[&keys[0]]);
+        let second = version(list_of(&[&keys[0], &keys[1]]), 2);
+        let third = version(list_of(&[&keys[0], &keys[1], &keys[2]]), 3);
+        // Only the third coordinator, who is not on the second list, signs
+        // the third change.
+        let changes = [
+            MultiSigned::sign(&[&keys[0]], second.clone()),
+            MultiSigned::sign(&[&keys[2]], third),
+        ];
+
+        let followed = start.follow(&changes);
+
+        assert_eq!(followed.list, second);
+        assert_eq!(followed.taken, changes[..1]);
+        assert_eq!(
+            followed.refused,
+            Some(TrustError::TooFewSignatures {
+                signed: 0,
+                needed: 2
+            })
+        );
+    }
+
+    #[test]
+    fn changes_to_versions_already_reached_are_skipped() {
+        let first = key(10);
+        let start = list_of(&[&first]);
+        let second = version(start.clone(), 2);
+        let changes = [
+            MultiSigned::sign(&[&first], version(start.clone(), 1)),
+            MultiSigned::sign(&[&first], second.clone()),
+        ];
+
+        let followed = second.follow(&changes);
+
+        assert_eq!(followed.list, second);
+        assert!(followed.taken.is_empty());
+        assert_eq!(followed.refused, None);
     }
 
     #[test]

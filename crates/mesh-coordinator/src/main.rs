@@ -11,9 +11,19 @@
 //! ```sh
 //! mesh-coordinator --data ./data/coordinator credit ana@example.org 8000
 //! ```
+//!
+//! To add or remove a coordinator, write the new coordinator list with a
+//! higher version, have most of the current coordinators sign it in turn, and
+//! give the result to every coordinator, which serves it to clients:
+//!
+//! ```sh
+//! mesh-coordinator --data ./data/a sign-list next.json > by-a.json
+//! mesh-coordinator --data ./data/b sign-list next.json --signed-by-others by-a.json > change.json
+//! mesh-coordinator --data ./data/a add-list-change change.json --starting-list coordinators.json
+//! ```
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -59,6 +69,34 @@ struct Arguments {
 enum Command {
     /// Adds tokens to an account's paid balance, and prints the new balance.
     Credit { email: String, tokens: u64 },
+    /// Signs a new version of the coordinator list with this coordinator's
+    /// key and prints it. To collect several coordinators' signatures, pass
+    /// the output of the one before with `--signed-by-others`.
+    SignList {
+        /// The JSON coordinator list to sign, with a version above the
+        /// current one.
+        list: PathBuf,
+        /// The output of another coordinator's `sign-list` for the same list.
+        #[arg(long)]
+        signed_by_others: Option<PathBuf>,
+    },
+    /// Starts serving a signed change to the coordinator list, which clients
+    /// then take in. Every coordinator is given the same change.
+    AddListChange {
+        /// The output of `sign-list`, signed by most of the coordinators on
+        /// the list before it.
+        change: PathBuf,
+        /// The coordinator list clients start with. Needed for the first
+        /// change only; later ones follow the one before.
+        #[arg(long)]
+        starting_list: Option<PathBuf>,
+    },
+}
+
+/// The JSON in `path`, parsed as a `T`.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    let json = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// A location written as `latitude,longitude`, such as `50.11,8.68`.
@@ -78,10 +116,35 @@ async fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
     let data = CoordinatorData::open(&arguments.data)
         .with_context(|| format!("opening {}", arguments.data.display()))?;
-    if let Some(Command::Credit { email, tokens }) = &arguments.command {
-        let balance = data.credit(email, *tokens).await?;
-        println!("{email} now has {balance} tokens");
-        return Ok(());
+    match &arguments.command {
+        Some(Command::Credit { email, tokens }) => {
+            let balance = data.credit(email, *tokens).await?;
+            println!("{email} now has {balance} tokens");
+            return Ok(());
+        }
+        Some(Command::SignList {
+            list,
+            signed_by_others,
+        }) => {
+            let earlier = signed_by_others.as_deref().map(read_json).transpose()?;
+            let signed = data.sign_list_change(read_json(list)?, earlier)?;
+            println!("{}", serde_json::to_string_pretty(&signed)?);
+            return Ok(());
+        }
+        Some(Command::AddListChange {
+            change,
+            starting_list,
+        }) => {
+            let starting = starting_list.as_deref().map(read_json).transpose()?;
+            let change = read_json(change)?;
+            data.add_list_change(&change, starting.as_ref()).await?;
+            println!(
+                "serving the coordinator list at version {}",
+                change.body.version
+            );
+            return Ok(());
+        }
+        None => {}
     }
     let settings = CoordinatorSettings {
         publish_interval: Duration::from_secs(arguments.publish_seconds),

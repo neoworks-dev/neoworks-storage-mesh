@@ -36,6 +36,10 @@
 //! found by a hash of the recipient's key and the week. A device that saves
 //! tells the account's other devices that way ([`change_notices`]).
 //!
+//! The list of coordinators a client trusts is not fixed: it takes the
+//! changes coordinators serve, each signed by most of the list before it
+//! ([`coordinator_list`]).
+//!
 //! A new device signs in with an email and password, which lead it to the
 //! account's secret, locked in a pointer in the mesh ([`sign_in_bundle`]).
 
@@ -47,6 +51,7 @@ pub mod chunk_registration;
 pub mod chunking;
 pub mod collection;
 pub mod commits;
+pub mod coordinator_list;
 mod download;
 pub mod encryption;
 pub mod erasure;
