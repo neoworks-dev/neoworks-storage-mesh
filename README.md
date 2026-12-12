@@ -65,6 +65,8 @@ next.
   binary.
 - `crates/mesh-client`: chunking, encryption, erasure coding, placement,
   upload, download, audits and repair, and the `mesh` binary.
+- `crates/mesh-transport`: a prototype of the node's requests over iroh
+  connections dialed by public key (#18). Nothing else depends on it yet.
 
 ## Try it
 
