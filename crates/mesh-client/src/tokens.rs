@@ -8,7 +8,7 @@
 //! the requests.
 
 use blind_rsa_signatures::{BlindSignature, DefaultRng, PublicKeySha384PSSRandomized};
-use mesh_core::node_list::{CoordinatorList, TrustError};
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList, TrustError};
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{
     HexBytes, ISSUE_ROUTE, IssueRequest, IssueResponse, Token, TokenKey, TokenKind, token_key_path,
@@ -40,6 +40,18 @@ pub async fn token_key(
     coordinators: &CoordinatorList,
     kind: TokenKind,
 ) -> Result<TokenKey, TokenError> {
+    let key = signed_token_key(client, coordinator, coordinators, kind).await?;
+    Ok(key.body)
+}
+
+/// Like [`token_key`], with the signature, whose signer is the coordinator
+/// that will issue tokens under the key.
+async fn signed_token_key(
+    client: &NodeClient,
+    coordinator: &str,
+    coordinators: &CoordinatorList,
+    kind: TokenKind,
+) -> Result<Signed<TokenKey>, TokenError> {
     let url = format!(
         "{}{}",
         coordinator.trim_end_matches('/'),
@@ -57,7 +69,7 @@ pub async fn token_key(
     if key.body.kind != kind {
         return Err(TokenError::UnexpectedAnswer);
     }
-    Ok(key.body)
+    Ok(key)
 }
 
 /// `count` new tokens of `kind` and this month for the account `email`,
@@ -72,7 +84,9 @@ pub async fn get_tokens(
     kind: TokenKind,
     count: usize,
 ) -> Result<Vec<Token>, TokenError> {
-    let key = token_key(client, coordinator, coordinators, kind).await?;
+    let signed_key = signed_token_key(client, coordinator, coordinators, kind).await?;
+    let issuer = CoordinatorKey(signed_key.signer);
+    let key = signed_key.body;
     let public_key = PublicKeySha384PSSRandomized::from_der(&key.public_key)
         .map_err(|_| TokenError::UnexpectedAnswer)?;
     let mut messages = Vec::with_capacity(count);
@@ -115,6 +129,7 @@ pub async fn get_tokens(
             .msg_randomizer
             .ok_or(TokenError::UnexpectedAnswer)?;
         tokens.push(Token {
+            issuer,
             month: key.month,
             kind,
             message,

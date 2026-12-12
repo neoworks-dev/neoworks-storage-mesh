@@ -29,7 +29,7 @@ use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
 use mesh_core::sign_in::KdfParams;
 use mesh_core::tokens::TokenKind;
 use mesh_core::{NodeId, PieceId};
-use mesh_node::{NodeSettings, Registration};
+use mesh_node::{NodeSettings, Registration, TokenSettings};
 use tempfile::TempDir;
 use test_nodes::{TestNode, download_bytes, node_list, random_file, start_nodes, store_on, urls};
 use tokio::net::TcpListener;
@@ -314,7 +314,10 @@ async fn a_chunk_with_a_spare_waits_for_the_delay() {
 async fn nodes_that_require_tokens_are_paid_for_rebuilt_pieces() {
     let (_data, coordinator, coordinators) = start_coordinator(Duration::ZERO, &[]).await;
     let settings = NodeSettings {
-        require_tokens: Some(coordinator.clone()),
+        require_tokens: Some(TokenSettings {
+            coordinators: coordinators.clone(),
+            price_coordinator: coordinator.clone(),
+        }),
         ..NodeSettings::default()
     };
     let (nodes, _) = start_registered_nodes(&coordinator, &coordinators, 7, settings).await;

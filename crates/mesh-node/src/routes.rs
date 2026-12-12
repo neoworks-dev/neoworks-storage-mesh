@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use mesh_core::node_list::CoordinatorList;
 use mesh_core::pointer::{Pointer, parse_owner};
 use mesh_core::protocol::{
     BATCH_LEASE_ROUTE, BatchRenewRequest, BatchRenewResponse, CHALLENGE_ROUTE, ChallengeRequest,
@@ -54,9 +55,9 @@ pub(crate) struct Node {
     pub(crate) contact_senders: Arc<Mutex<ContactSenders>>,
     pub(crate) identity: Arc<NodeIdentity>,
     pub(crate) max_lease_seconds: u64,
-    /// The coordinator tokens are spent at, when the node requires them.
-    pub(crate) token_coordinator: Option<String>,
-    /// The node's price there, when the node requires tokens.
+    /// The coordinators whose tokens the node takes, when it requires them.
+    pub(crate) token_coordinators: Option<Arc<CoordinatorList>>,
+    /// The node's price, when the node requires tokens.
     pub(crate) price: Option<Arc<OwnPrice>>,
     /// Signs the node's token spends, so the coordinator knows which node
     /// spent them.
@@ -87,9 +88,9 @@ pub fn router(
         public_key,
     };
     let http = reqwest::Client::new();
-    let price = settings.require_tokens.as_ref().map(|coordinator| {
+    let price = settings.require_tokens.as_ref().map(|tokens| {
         Arc::new(OwnPrice::new(
-            coordinator.clone(),
+            tokens.price_coordinator.clone(),
             identity.node_id,
             http.clone(),
         ))
@@ -103,7 +104,10 @@ pub fn router(
         contact_senders: Arc::new(Mutex::new(ContactSenders::default())),
         identity: Arc::new(identity),
         max_lease_seconds: settings.max_lease.as_secs(),
-        token_coordinator: settings.require_tokens.clone(),
+        token_coordinators: settings
+            .require_tokens
+            .as_ref()
+            .map(|tokens| Arc::new(tokens.coordinators.clone())),
         price,
         key,
         http,
@@ -169,7 +173,7 @@ async fn storage_end(
     if let Some(tab) = &query.tab {
         return tab_routes::charge(node, tab, len).await;
     }
-    if node.token_coordinator.is_some() {
+    if node.token_coordinators.is_some() {
         return Err((StatusCode::PAYMENT_REQUIRED, PAYMENT_REQUIRED.to_string()));
     }
     let Some(lease_seconds) = query.lease_seconds else {
@@ -195,7 +199,7 @@ async fn renew_lease(
 ) -> Response {
     // Free renewals would keep pieces alive without paying; with tokens,
     // renewing is moving pieces into a new tab.
-    if node.token_coordinator.is_some() {
+    if node.token_coordinators.is_some() {
         return payment_required();
     }
     let expires_at = match lease_end(&node, &query) {
@@ -215,7 +219,7 @@ async fn renew_leases(
     Query(query): Query<LeaseQuery>,
     Json(request): Json<BatchRenewRequest>,
 ) -> Response {
-    if node.token_coordinator.is_some() {
+    if node.token_coordinators.is_some() {
         return payment_required();
     }
     if request.pieces.len() > MAX_BATCH_PIECES {

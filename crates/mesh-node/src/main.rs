@@ -12,6 +12,13 @@
 //!     --operator alice --network AS3320 --region de --capacity-gb 500
 //! ```
 //!
+//! A registered node can store only against tabs paid with tokens, taking
+//! the tokens of the coordinators in a coordinator list file:
+//!
+//! ```sh
+//! mesh-node … --coordinator http://127.0.0.1:7000 … --require-tokens coordinators.json
+//! ```
+//!
 //! Pieces can live in an S3-compatible bucket instead of the data directory,
 //! which still holds the node's key and its leases:
 //!
@@ -26,7 +33,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Args, Parser};
-use mesh_node::{Bucket, BucketSettings, NodeData, NodeSettings, Registration};
+use mesh_node::{Bucket, BucketSettings, NodeData, NodeSettings, Registration, TokenSettings};
 use tokio::net::TcpListener;
 
 /// How often the node registers again, so a coordinator that lost its
@@ -46,10 +53,11 @@ struct Arguments {
     /// The longest lease the node grants, in days.
     #[arg(long, default_value_t = 30)]
     max_lease_days: u64,
-    /// Store pieces only against tabs paid with tokens, spent at this
-    /// coordinator.
-    #[arg(long)]
-    require_tokens: Option<String>,
+    /// Store pieces only against tabs paid with tokens of the coordinators
+    /// in this coordinator list file. The node's price is looked up at the
+    /// coordinator it registers with, so this needs `--coordinator`.
+    #[arg(long, requires = "coordinator")]
+    require_tokens: Option<PathBuf>,
     #[command(flatten)]
     bucket: BucketArguments,
     #[command(flatten)]
@@ -139,12 +147,30 @@ impl RegistrationArguments {
     }
 }
 
+/// The token settings, when the arguments ask the node to require tokens.
+fn token_settings(arguments: &Arguments) -> anyhow::Result<Option<TokenSettings>> {
+    let Some(path) = &arguments.require_tokens else {
+        return Ok(None);
+    };
+    // clap refuses `--require-tokens` without `--coordinator`.
+    let Some(price_coordinator) = arguments.registration.coordinator.clone() else {
+        anyhow::bail!("--require-tokens needs --coordinator");
+    };
+    let json = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let coordinators =
+        serde_json::from_slice(&json).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(TokenSettings {
+        coordinators,
+        price_coordinator,
+    }))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
     let settings = NodeSettings {
         max_lease: Duration::from_secs(arguments.max_lease_days * 24 * 60 * 60),
-        require_tokens: arguments.require_tokens.clone(),
+        require_tokens: token_settings(&arguments)?,
         ..NodeSettings::default()
     };
     let data = match arguments.bucket.settings()? {

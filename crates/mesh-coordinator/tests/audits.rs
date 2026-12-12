@@ -5,17 +5,18 @@
 use std::time::Duration;
 
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
-use mesh_core::node_list::NodeSnapshot;
+use mesh_core::node_list::{CoordinatorList, ListedCoordinator, NodeSnapshot};
 use mesh_core::signed::Signed;
-use mesh_node::{NodeData, NodeSettings, Registration, register};
+use mesh_node::{NodeData, NodeSettings, Registration, TokenSettings, register};
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 /// A coordinator that probes, audits and publishes every 100 ms.
-async fn start_coordinator() -> (TempDir, String) {
+async fn start_coordinator() -> (TempDir, String, CoordinatorList) {
     let directory = tempfile::tempdir().unwrap();
     let data = CoordinatorData::open(directory.path()).unwrap();
+    let key = data.public_key();
     let settings = CoordinatorSettings {
         publish_interval: Duration::from_millis(100),
         probe_interval: Duration::from_millis(100),
@@ -26,7 +27,14 @@ async fn start_coordinator() -> (TempDir, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(mesh_coordinator::serve(listener, data, settings));
-    (directory, url)
+    let coordinators = CoordinatorList {
+        version: 1,
+        coordinators: vec![ListedCoordinator {
+            key,
+            url: url.clone(),
+        }],
+    };
+    (directory, url, coordinators)
 }
 
 /// A node with `settings`, registered at `coordinator`; its data directory.
@@ -78,7 +86,7 @@ async fn audit_share_where(coordinator: &str, wanted: impl Fn(u16) -> bool) -> u
 
 #[tokio::test]
 async fn a_node_that_keeps_its_audit_piece_passes() {
-    let (_coordinator_data, coordinator) = start_coordinator().await;
+    let (_coordinator_data, coordinator, _) = start_coordinator().await;
     let node_data = start_registered_node(&coordinator, NodeSettings::default()).await;
 
     let share = audit_share_where(&coordinator, |_| true).await;
@@ -92,9 +100,12 @@ async fn a_node_that_keeps_its_audit_piece_passes() {
 
 #[tokio::test]
 async fn a_node_that_requires_tokens_is_paid_and_audited() {
-    let (_coordinator_data, coordinator) = start_coordinator().await;
+    let (_coordinator_data, coordinator, coordinators) = start_coordinator().await;
     let settings = NodeSettings {
-        require_tokens: Some(coordinator.clone()),
+        require_tokens: Some(TokenSettings {
+            coordinators,
+            price_coordinator: coordinator.clone(),
+        }),
         ..NodeSettings::default()
     };
     let _node_data = start_registered_node(&coordinator, settings).await;
@@ -106,7 +117,7 @@ async fn a_node_that_requires_tokens_is_paid_and_audited() {
 
 #[tokio::test]
 async fn a_node_that_loses_its_audit_piece_fails() {
-    let (_coordinator_data, coordinator) = start_coordinator().await;
+    let (_coordinator_data, coordinator, _) = start_coordinator().await;
     let node_data = start_registered_node(&coordinator, NodeSettings::default()).await;
     audit_share_where(&coordinator, |share| share == 1000).await;
 

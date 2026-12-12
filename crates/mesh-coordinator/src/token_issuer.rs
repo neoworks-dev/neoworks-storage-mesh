@@ -16,6 +16,7 @@ use blind_rsa_signatures::{
     BlindMessage, DefaultRng, KeyPairSha384PSSRandomized, PublicKeySha384PSSRandomized,
     SecretKeySha384PSSRandomized,
 };
+use mesh_core::node_list::CoordinatorKey;
 use mesh_core::sign_in::normalize_email;
 use mesh_core::tokens::{HexBytes, Token, TokenKind};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +28,9 @@ const KEY_BITS: usize = 2048;
 /// Token keys, balances, issued counts and spent tokens.
 pub struct TokenIssuer {
     connection: Mutex<Connection>,
+    /// This coordinator's key, which the tokens it signs name as their
+    /// issuer.
+    issuer: CoordinatorKey,
 }
 
 /// Why tokens could not be issued.
@@ -51,13 +55,15 @@ pub enum Spent {
     Now,
     /// It was spent before.
     Before,
-    /// Its month is over, or its signature does not hold.
+    /// Another coordinator issued it, its month is over, or its signature
+    /// does not hold.
     Invalid,
 }
 
 impl TokenIssuer {
-    /// Opens the token tables in `directory`, creating them if needed.
-    pub fn open(directory: &Path) -> rusqlite::Result<Self> {
+    /// Opens the token tables in `directory`, creating them if needed, for
+    /// the coordinator with the key `issuer`.
+    pub fn open(directory: &Path, issuer: CoordinatorKey) -> rusqlite::Result<Self> {
         let connection = Connection::open(directory.join("tokens.sqlite3"))?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS token_key (
@@ -86,6 +92,7 @@ impl TokenIssuer {
         )?;
         Ok(TokenIssuer {
             connection: Mutex::new(connection),
+            issuer,
         })
     }
 
@@ -191,6 +198,7 @@ impl TokenIssuer {
             .msg_randomizer
             .ok_or_else(|| IssueError::Key("blinding set no randomizer".into()))?;
         Ok(Token {
+            issuer: self.issuer,
             month,
             kind: TokenKind::Paid,
             message,
@@ -226,6 +234,12 @@ impl TokenIssuer {
 
     /// Spends `token` at `current_month`, once.
     pub async fn spend(&self, token: &Token, current_month: u64) -> Result<Spent, IssueError> {
+        // Only the issuer keeps the spent list of its tokens. Recording
+        // another coordinator's token here would let it be spent once at
+        // each coordinator.
+        if token.issuer != self.issuer {
+            return Ok(Spent::Invalid);
+        }
         let connection = self.connection.lock().await;
         // A token is valid in its month and the next.
         let is_valid_month = token.month == current_month || token.month + 1 == current_month;
@@ -341,10 +355,31 @@ fn key_of(
 mod tests {
     use super::*;
 
+    const OWN_KEY: CoordinatorKey = CoordinatorKey([1; 32]);
+
     fn issuer() -> (tempfile::TempDir, TokenIssuer) {
         let directory = tempfile::tempdir().unwrap();
-        let issuer = TokenIssuer::open(directory.path()).unwrap();
+        let issuer = TokenIssuer::open(directory.path(), OWN_KEY).unwrap();
         (directory, issuer)
+    }
+
+    #[tokio::test]
+    async fn own_tokens_name_this_coordinator_and_spend_once() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+
+        assert_eq!(token.issuer, OWN_KEY);
+        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Now);
+        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Before);
+    }
+
+    #[tokio::test]
+    async fn tokens_naming_another_issuer_are_not_spent_here() {
+        let (_directory, issuer) = issuer();
+        let mut token = issuer.mint_own(7).await.unwrap();
+        token.issuer = CoordinatorKey([2; 32]);
+
+        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Invalid);
     }
 
     #[tokio::test]

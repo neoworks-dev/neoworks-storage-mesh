@@ -54,10 +54,13 @@ impl Wallet {
 
 #[cfg(test)]
 mod tests {
+    use mesh_core::node_list::CoordinatorKey;
+
     use super::*;
 
     fn token(kind: TokenKind, month: u64, byte: u8) -> Token {
         Token {
+            issuer: CoordinatorKey([1; 32]),
             month,
             kind,
             message: [byte; 32],

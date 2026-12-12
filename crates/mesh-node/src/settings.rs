@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use mesh_core::node_list::CoordinatorList;
+
 /// How a node runs.
 #[derive(Clone, Debug)]
 pub struct NodeSettings {
@@ -12,14 +14,26 @@ pub struct NodeSettings {
     /// lease ended is already gone to every request; the sweep only frees the
     /// disk.
     pub sweep_interval: Duration,
-    /// The coordinator to spend tokens at. When set, the node stores pieces
-    /// only against tabs paid with tokens; when not, it grants leases to
-    /// anyone, as a node for testing or a private network does.
-    pub require_tokens: Option<String>,
+    /// Where tokens are spent and the price is looked up. When set, the node
+    /// stores pieces only against tabs paid with tokens; when not, it grants
+    /// leases to anyone, as a node for testing or a private network does.
+    pub require_tokens: Option<TokenSettings>,
     /// The bytes all mailbox messages together may take. Mailboxes are free,
     /// and contact mailboxes need no proof of work, so without a limit anyone
     /// could fill the node's disk with messages.
     pub mailbox_bytes: u64,
+}
+
+/// Where a node that requires tokens spends them and finds its price.
+#[derive(Clone, Debug)]
+pub struct TokenSettings {
+    /// The coordinators whose tokens the node takes. Each token is spent at
+    /// the URL its issuer has on this list, and tokens of issuers not on it
+    /// are refused.
+    pub coordinators: CoordinatorList,
+    /// The coordinator the node is registered with, whose node list holds
+    /// the node's price.
+    pub price_coordinator: String,
 }
 
 impl Default for NodeSettings {

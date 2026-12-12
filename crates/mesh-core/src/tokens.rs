@@ -18,9 +18,9 @@
 //! sending blinded random messages; the coordinator signs them and learns
 //! only how many. The device unblinds the signatures into tokens, and later
 //! hands them to nodes, which cannot link a token to the account it was
-//! issued to. Each token is spent once, at the coordinator, by the node it
-//! was handed to, which signs the request with its key; the coordinator
-//! keeps the list of spent tokens.
+//! issued to. Each token names the coordinator that issued it, and is spent
+//! once, at that coordinator, by the node it was handed to, which signs the
+//! request with its key; the coordinator keeps the list of spent tokens.
 //!
 //! A token is valid in its month and the next, so tokens bought near the end
 //! of a month are not lost. A month's public key is signed with the
@@ -40,6 +40,7 @@ use blind_rsa_signatures::{MessageRandomizer, PublicKeySha384PSSRandomized, Sign
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::node_list::CoordinatorKey;
 use crate::signed::SignedBody;
 
 /// The route of the current month's token key of a kind, in the router
@@ -135,6 +136,10 @@ pub struct HexBytes(#[serde(with = "hex")] pub Vec<u8>);
 /// it, which the coordinator never saw together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
+    /// The coordinator whose month key signed the token, which is where
+    /// nodes spend it. The signature does not cover this field, but a token
+    /// naming the wrong issuer fails the check against that issuer's key.
+    pub issuer: CoordinatorKey,
     pub month: u64,
     pub kind: TokenKind,
     #[serde(with = "hex")]

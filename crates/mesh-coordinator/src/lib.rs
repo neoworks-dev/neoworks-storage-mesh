@@ -159,7 +159,7 @@ impl CoordinatorData {
             audits: AuditLog::open(directory)?,
             accounts: Accounts::open(directory, fake_salt_key)?,
             mailbox_keys: MailboxKeys::open(directory, fake_mailbox_key_secret)?,
-            tokens: TokenIssuer::open(directory)?,
+            tokens: TokenIssuer::open(directory, CoordinatorKey(key.verifying_key().to_bytes()))?,
             warnings: ExpiryWarnings::open(directory).map_err(OpenError::Warnings)?,
             key,
         })

@@ -40,7 +40,7 @@ pub use piece_store::{ChallengeAnswer, PieceStore, StoreError};
 pub use pointer_store::{PointerPut, PointerStore, PointerStoreError};
 pub use registration::{Registration, RegistrationError, register, register_forever};
 pub use routes::router;
-pub use settings::NodeSettings;
+pub use settings::{NodeSettings, TokenSettings};
 pub use tab_book::TabBook;
 
 use std::net::SocketAddr;

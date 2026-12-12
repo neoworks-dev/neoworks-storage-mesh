@@ -205,6 +205,8 @@ fn utc_date(unix_seconds: u64) -> String {
 mod tests {
     use std::time::Duration;
 
+    use mesh_core::node_list::CoordinatorKey;
+
     use super::*;
 
     fn settings() -> CoordinatorSettings {
@@ -240,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn a_lapsed_account_is_warned_once_of_each_kind() {
         let directory = tempfile::tempdir().unwrap();
-        let tokens = TokenIssuer::open(directory.path()).unwrap();
+        let tokens = TokenIssuer::open(directory.path(), CoordinatorKey([1; 32])).unwrap();
         let warnings = ExpiryWarnings::open(directory.path()).unwrap();
         tokens
             .record_issued("ana@example.org", 599, 10)

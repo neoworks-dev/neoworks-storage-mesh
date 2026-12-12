@@ -15,11 +15,11 @@ use mesh_client::tokens::get_tokens;
 use mesh_client::{NodeClient, NodeRequestError, upload};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::PieceId;
-use mesh_core::node_list::{CoordinatorList, ListedCoordinator, NodeSnapshot};
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator, NodeSnapshot};
 use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{Token, TokenKind};
-use mesh_node::{NodeSettings, Registration, register};
+use mesh_node::{NodeSettings, Registration, TokenSettings, register};
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use test_nodes::{TestNode, download_bytes, node_list, random_file, start_nodes, urls};
@@ -64,7 +64,10 @@ async fn start_with_account() -> (
     };
     tokio::spawn(mesh_coordinator::serve(listener, data, settings));
     let nodes = start_nodes(NodeSettings {
-        require_tokens: Some(coordinator.clone()),
+        require_tokens: Some(TokenSettings {
+            coordinators: coordinators.clone(),
+            price_coordinator: coordinator.clone(),
+        }),
         ..NodeSettings::default()
     })
     .await;
@@ -312,4 +315,29 @@ async fn a_spent_token_does_not_pay_a_second_tab() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn a_token_naming_an_unlisted_issuer_pays_nothing_and_is_not_spent() {
+    let (_data, nodes, wallet) = start().await;
+    let client = NodeClient::new().unwrap();
+    let mut unlisted = wallet[0].clone();
+    unlisted.issuer = CoordinatorKey([9; 32]);
+
+    let refused = client
+        .pay_tab(&nodes[0].url, &new_tab_name(), &[unlisted])
+        .await;
+
+    assert!(matches!(
+        refused,
+        Err(NodeRequestError::Refused {
+            status: StatusCode::PAYMENT_REQUIRED,
+            ..
+        })
+    ));
+    // The node asked no coordinator, so the real token still pays.
+    client
+        .pay_tab(&nodes[0].url, &new_tab_name(), &wallet[..1])
+        .await
+        .unwrap();
 }

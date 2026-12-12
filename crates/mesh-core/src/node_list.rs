@@ -229,6 +229,14 @@ impl CoordinatorList {
             .any(|coordinator| coordinator.key == *key)
     }
 
+    /// Where the coordinator with `key` is reached, if it is on the list.
+    pub fn url_of(&self, key: &CoordinatorKey) -> Option<&str> {
+        self.coordinators
+            .iter()
+            .find(|coordinator| coordinator.key == *key)
+            .map(|coordinator| coordinator.url.as_str())
+    }
+
     fn check_signer(&self, signer: [u8; 32]) -> Result<(), TrustError> {
         if !self.contains(&CoordinatorKey(signer)) {
             return Err(TrustError::UnknownSigner);
@@ -422,5 +430,20 @@ mod tests {
                 needed: 1
             })
         );
+    }
+
+    #[test]
+    fn only_listed_coordinators_have_a_url() {
+        let listed = key(10);
+        let list = list_of(&[&listed]);
+
+        let listed_key = CoordinatorKey(listed.verifying_key().to_bytes());
+        let stranger_key = CoordinatorKey(key(11).verifying_key().to_bytes());
+
+        assert_eq!(
+            list.url_of(&listed_key),
+            Some("https://coordinator.example.org")
+        );
+        assert_eq!(list.url_of(&stranger_key), None);
     }
 }

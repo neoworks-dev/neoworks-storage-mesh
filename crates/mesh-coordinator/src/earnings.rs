@@ -384,6 +384,8 @@ pub async fn pay_out_forever(
 
 #[cfg(test)]
 mod tests {
+    use mesh_core::node_list::CoordinatorKey;
+
     use super::*;
 
     fn node(byte: u8) -> NodeId {
@@ -448,7 +450,7 @@ mod tests {
         let earnings = Earnings::open(directory.path()).unwrap();
         let registry = Registry::open(directory.path()).unwrap();
         let audits = AuditLog::open(directory.path()).unwrap();
-        let tokens = TokenIssuer::open(directory.path()).unwrap();
+        let tokens = TokenIssuer::open(directory.path(), CoordinatorKey([1; 32])).unwrap();
         registry.record_probe(&node(1), 50, true).await.unwrap();
         for _ in 0..passed {
             audits.record(&node(1), 50, true).await.unwrap();

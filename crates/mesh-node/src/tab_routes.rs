@@ -2,7 +2,8 @@
 //! requests.
 //!
 //! The node takes tokens on trust only after spending them at the
-//! coordinator: a token that was forged, is from an ended month or was spent
+//! coordinator that issued them, at the URL the node's coordinator list
+//! gives for it: a token that was forged, is from an ended month or was spent
 //! before comes back refused there, so the node needs no token keys itself.
 //! It signs each spend with its key, so the coordinator knows which node
 //! took the token.
@@ -53,12 +54,17 @@ async fn pay_tab(
         let reason = format!("at most {MAX_TOKENS_PER_REQUEST} tokens per request");
         return (StatusCode::BAD_REQUEST, reason).into_response();
     }
-    let Some(coordinator) = &node.token_coordinator else {
+    let Some(coordinators) = &node.token_coordinators else {
         return (StatusCode::NOT_FOUND, "this node takes no tokens").into_response();
     };
     let mut paid = 0;
     for token in &request.tokens {
-        if spend(&node, coordinator, token).await {
+        // A coordinator off the list could sign tokens for itself and spend
+        // them at itself, so the node would store for nothing.
+        let Some(issuer_url) = coordinators.url_of(&token.issuer) else {
+            continue;
+        };
+        if spend(&node, issuer_url, token).await {
             paid += 1;
         }
     }
@@ -88,9 +94,9 @@ async fn pay_tab(
     }
 }
 
-/// Whether `token` was valid and is now spent at `coordinator` for this
-/// node. A token the coordinator could not be asked about counts as unpaid;
-/// the client keeps it and may try again.
+/// Whether `token` was valid and is now spent at `coordinator`, its issuer,
+/// for this node. A token the coordinator could not be asked about counts as
+/// unpaid; the client keeps it and may try again.
 async fn spend(node: &Node, coordinator: &str, token: &Token) -> bool {
     let url = format!("{}{SPEND_ROUTE}", coordinator.trim_end_matches('/'));
     let request = SpendRequest {
