@@ -206,10 +206,10 @@ async fn list_where(
 ) -> NodeList {
     let client = NodeClient::new().unwrap();
     for _ in 0..100 {
-        if let Ok((list, _)) = NodeList::fetch(&client, coordinator, coordinators).await {
-            if wanted(&list) {
-                return list;
-            }
+        if let Ok((list, _)) = NodeList::fetch(&client, coordinator, coordinators).await
+            && wanted(&list)
+        {
+            return list;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -240,10 +240,12 @@ fn random_segments(segment_count: u32) -> Vec<u32> {
     let mut random = [0u8; 4 * SEGMENTS_PER_CHALLENGE];
     getrandom::fill(&mut random).expect("the operating system's random source works");
     random
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         // The remainder favours low numbers by at most count / 2^32, far too
         // little for a node to make use of.
-        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % segment_count)
+        .map(|bytes| u32::from_le_bytes(*bytes) % segment_count)
         .collect()
 }
 

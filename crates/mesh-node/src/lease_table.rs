@@ -85,10 +85,8 @@ impl LeaseTable {
             return Ok(None);
         };
         let mut hashes = Vec::with_capacity(bytes.len() / 32);
-        for chunk in bytes.chunks_exact(32) {
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(chunk);
-            hashes.push(MerkleHash::from_bytes(hash));
+        for hash in bytes.as_chunks::<32>().0 {
+            hashes.push(MerkleHash::from_bytes(*hash));
         }
         Ok(Some(hashes))
     }

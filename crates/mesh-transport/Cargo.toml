@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Prototype: the node's HTTP requests over iroh connections dialed by public key"
 edition.workspace = true
 license.workspace = true
-rust-version = "1.91"
+rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
@@ -12,14 +12,20 @@ axum.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-iroh = "1.7"
+# iroh's defaults are `metrics`, `portmapper`, `fast-apple-datapath` and
+# `tls-ring-ml-kem`. The last one brings the ring TLS provider next to the
+# aws-lc-rs that `reqwest` uses (see the workspace manifest), so the defaults
+# are off and `tls-aws-lc-rs` replaces it: one provider in every binary, and
+# no provider to install by hand. The dev-dependency below must repeat
+# `default-features = false`, or Cargo turns the defaults back on.
+iroh = { version = "1.7", default-features = false, features = ["metrics", "portmapper", "fast-apple-datapath", "tls-aws-lc-rs"] }
 mesh-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-iroh = { version = "1.7", features = ["test-utils"] }
+iroh = { version = "1.7", default-features = false, features = ["test-utils"] }
 iroh-relay = { version = "1.7", features = ["server", "test-utils"] }
 mesh-client.workspace = true
 mesh-node.workspace = true

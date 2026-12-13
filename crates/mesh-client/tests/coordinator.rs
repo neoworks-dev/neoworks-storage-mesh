@@ -46,10 +46,10 @@ async fn list_with(
     count: usize,
 ) -> NodeList {
     for _ in 0..50 {
-        if let Ok((list, _)) = NodeList::fetch(client, coordinator, coordinators).await {
-            if list.nodes.len() >= count {
-                return list;
-            }
+        if let Ok((list, _)) = NodeList::fetch(client, coordinator, coordinators).await
+            && list.nodes.len() >= count
+        {
+            return list;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
