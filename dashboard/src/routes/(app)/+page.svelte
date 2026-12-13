@@ -110,8 +110,6 @@
 </svelte:head>
 
 <div class="flex flex-col gap-4">
-	<h1 class="text-title">Overview</h1>
-
 	{#if setupUnfinished}
 		<List variant="card">
 			<ListItem headline="Finish setup" icon={RocketIcon} href={resolve('/(app)/onboarding')} chevron />

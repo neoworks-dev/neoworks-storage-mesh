@@ -26,8 +26,6 @@
 </svelte:head>
 
 <div class="flex flex-col gap-4">
-	<h1 class="text-title">Activity</h1>
-
 	{#if loadError !== null}
 		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 	{:else if activity === null}

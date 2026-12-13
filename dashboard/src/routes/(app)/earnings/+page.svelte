@@ -44,8 +44,6 @@
 </svelte:head>
 
 <div class="flex flex-col gap-4">
-	<h1 class="text-title">Earnings</h1>
-
 	{#if earnings.kind === 'loading' || returns.kind === 'loading'}
 		<Loading />
 	{/if}
