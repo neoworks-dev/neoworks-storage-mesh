@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use mesh_node::BucketSettings;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
 
 /// What the fake store holds, by bucket and key.
 #[derive(Default)]
@@ -28,6 +29,17 @@ pub struct Contents {
     pub batch_deletes: usize,
     /// How many object bytes it answered GET and HEAD requests with.
     pub bytes_sent: usize,
+    /// Lets a test stall PUT requests; see [`FakeStore::hold_puts`].
+    put_gate: Arc<PutGate>,
+}
+
+/// What a PUT request waits for before the store keeps its object.
+#[derive(Default)]
+struct PutGate {
+    /// Told each time a PUT request arrives.
+    arrived: Notify,
+    /// A PUT request waits until nobody holds this for writing.
+    hold: Arc<RwLock<()>>,
 }
 
 /// A running fake store.
@@ -48,6 +60,20 @@ impl FakeStore {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         FakeStore { endpoint, contents }
+    }
+
+    /// Stalls every PUT request, after it has arrived and before the store
+    /// keeps its object, until the returned guard is dropped. This makes a
+    /// slow upload deterministic.
+    pub async fn hold_puts(&self) -> OwnedRwLockWriteGuard<()> {
+        let hold = self.contents.lock().unwrap().put_gate.hold.clone();
+        hold.write_owned().await
+    }
+
+    /// Waits until a PUT request has arrived at the store.
+    pub async fn put_arrived(&self) {
+        let gate = self.contents.lock().unwrap().put_gate.clone();
+        gate.arrived.notified().await;
     }
 
     /// Settings for the bucket `bucket` in this store.
@@ -96,6 +122,9 @@ async fn put_object(
     if !is_signed(&headers, &body) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let gate = contents.lock().unwrap().put_gate.clone();
+    gate.arrived.notify_one();
+    let _released = gate.hold.read().await;
     let mut contents = contents.lock().unwrap();
     contents.objects.insert((bucket, key), body.to_vec());
     StatusCode::OK.into_response()

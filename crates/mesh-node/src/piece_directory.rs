@@ -68,6 +68,19 @@ impl PieceDirectory {
         }
     }
 
+    /// The ids of all finished piece files. Uploads in progress and anything
+    /// not named by an id are left out.
+    pub async fn ids(&self) -> io::Result<Vec<PieceId>> {
+        let mut entries = tokio::fs::read_dir(&self.path).await?;
+        let mut ids = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if let Ok(id) = entry.file_name().to_string_lossy().parse() {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Deletes the files of `ids`; a missing file counts as deleted.
     pub async fn remove(&self, ids: &[PieceId]) -> io::Result<()> {
         for id in ids {

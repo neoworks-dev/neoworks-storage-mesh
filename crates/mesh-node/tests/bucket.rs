@@ -3,6 +3,8 @@
 
 mod fake_bucket;
 
+use std::sync::Arc;
+
 use fake_bucket::FakeStore;
 use mesh_core::PieceId;
 use mesh_core::merkle::{self, GROUP_SEGMENTS, SEGMENT_BYTES};
@@ -75,6 +77,31 @@ async fn bucket_store(store: &FakeStore, directory: &TempDir) -> PieceStore {
     PieceStore::open_with_bucket(directory.path(), bucket)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_sweep_during_a_slow_upload_leaves_no_object_without_a_lease() {
+    let store = FakeStore::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let pieces = Arc::new(bucket_store(&store, &directory).await);
+    let bytes = piece_bytes(500, 0);
+    let id = PieceId::of(&bytes);
+    let upload_stalled = store.hold_puts().await;
+    let upload = tokio::spawn({
+        let (pieces, bytes) = (pieces.clone(), bytes.clone());
+        // The lease ends at 100, before the sweep below runs at 150.
+        async move { pieces.put(&id, &bytes, 100).await }
+    });
+    store.put_arrived().await;
+
+    // The sweep runs while the bucket has not stored the object yet.
+    pieces.remove_ended(150).await.unwrap();
+    drop(upload_stalled);
+    upload.await.unwrap().unwrap();
+    pieces.remove_ended(150).await.unwrap();
+
+    assert_eq!(store.object_count("node-1"), 0);
+    assert_eq!(pieces.stored_bytes().await.unwrap(), 0);
 }
 
 /// The object bytes `store` has sent so far.

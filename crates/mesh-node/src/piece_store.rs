@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex as StdMutex, PoisonError};
 
 use mesh_core::PieceId;
 use mesh_core::merkle::{self, GROUP_SEGMENTS, MerkleHash, SEGMENT_BYTES, SegmentProof};
@@ -35,6 +36,43 @@ pub struct PieceStore {
     /// a sweep could delete the bytes of a piece that an upload renewed a
     /// moment before, losing a piece whose lease the node had just confirmed.
     leases: Mutex<LeaseTable>,
+    /// The pieces whose bytes a `put` is writing now, and how many puts are
+    /// writing each. The sweep leaves their leases alone. Only a `put` adds
+    /// to this, and only while holding the lease lock.
+    writing: StdMutex<BTreeMap<PieceId, usize>>,
+}
+
+/// A piece marked as being written; the mark ends when this is dropped, also
+/// when the upload is abandoned halfway.
+struct WriteInProgress<'a> {
+    writing: &'a StdMutex<BTreeMap<PieceId, usize>>,
+    id: PieceId,
+}
+
+impl<'a> WriteInProgress<'a> {
+    fn begin(writing: &'a StdMutex<BTreeMap<PieceId, usize>>, id: PieceId) -> Self {
+        *lock_ignoring_poison(writing).entry(id).or_insert(0) += 1;
+        WriteInProgress { writing, id }
+    }
+}
+
+impl Drop for WriteInProgress<'_> {
+    fn drop(&mut self) {
+        let mut writing = lock_ignoring_poison(self.writing);
+        let Some(count) = writing.get_mut(&self.id) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            writing.remove(&self.id);
+        }
+    }
+}
+
+/// Locks `mutex` even if a thread panicked while holding it. The map behind
+/// it is updated in single steps, so it is never left half-changed.
+fn lock_ignoring_poison<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Where a store keeps the pieces' bytes.
@@ -81,11 +119,13 @@ const GROUP_BYTES: usize = GROUP_SEGMENTS * SEGMENT_BYTES;
 impl PieceStore {
     /// Opens the store in `directory`, keeping pieces as files there,
     /// creating what is missing and deleting uploads that a previous run left
-    /// unfinished.
+    /// unfinished and piece files that have no lease.
     pub async fn open(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
         let directory = directory.as_ref();
         let pieces = PieceDirectory::open(directory).await?;
-        Self::with_bytes(directory, PieceBytes::Directory(pieces))
+        let store = Self::with_bytes(directory, PieceBytes::Directory(pieces))?;
+        store.remove_unleased_files().await?;
+        Ok(store)
     }
 
     /// Opens the store with its leases in `directory` and its pieces in
@@ -104,7 +144,43 @@ impl PieceStore {
         Ok(PieceStore {
             bytes,
             leases: Mutex::new(leases),
+            writing: StdMutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Deletes the piece files that no lease row points at.
+    ///
+    /// A `put` writes the lease before the bytes and a sweep removes the
+    /// bytes before the lease, so a running node never leaves such a file.
+    /// One can still be there from before that was so, or after the lease
+    /// table was lost or restored from an older copy. The node holds no
+    /// piece without a lease, so the file only takes space. Running this at
+    /// open, before any request, means no upload can be between its lease
+    /// and its bytes.
+    ///
+    /// A bucket is not scanned: listing millions of objects takes thousands
+    /// of requests, and the order above keeps it free of such objects.
+    async fn remove_unleased_files(&self) -> Result<(), StoreError> {
+        let PieceBytes::Directory(directory) = &self.bytes else {
+            return Ok(());
+        };
+        let leases = self.leases.lock().await;
+        let mut unleased = Vec::new();
+        for id in directory.ids().await? {
+            if leases.expires_at(&id)?.is_none() {
+                unleased.push(id);
+            }
+        }
+        directory.remove(&unleased).await?;
+        Ok(())
+    }
+
+    /// The pieces whose bytes a `put` is writing now.
+    fn being_written(&self) -> BTreeSet<PieceId> {
+        lock_ignoring_poison(&self.writing)
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Stores `bytes` as the piece `id` until at least `expires_at`, and
@@ -126,29 +202,48 @@ impl PieceStore {
         // The lease is written before the bytes. If the node stops in
         // between, the lease points at missing bytes, which read as "not
         // held" and which the sweep cleans up; the other order would leave
-        // bytes no lease ever deletes.
-        let group_hashes = match &self.bytes {
-            PieceBytes::Bucket(_) => Some(merkle::group_hashes(bytes)),
-            PieceBytes::Directory(_) => None,
-        };
-        let lease_end = {
-            let leases = self.leases.lock().await;
-            let lease_end = leases.extend(id, expires_at)?;
-            leases.record_len(id, bytes.len() as u64)?;
-            if let Some(group_hashes) = &group_hashes {
-                leases.record_group_hashes(id, group_hashes)?;
-            }
-            lease_end
-        };
+        // bytes no lease ever deletes. `_writing` keeps the sweep from
+        // deleting the lease until the bytes are down; see `begin_put`.
+        let (lease_end, _writing) = self.begin_put(id, bytes, expires_at).await?;
         // The bytes are written without the lock, so a slow upload to a
-        // bucket holds up no other request. The sweep can't delete them
-        // meanwhile: it deletes only what has ended, and this lease runs
-        // now, and a sweep already under way finished before the lease was
-        // written, since it holds the lock throughout.
+        // bucket holds up no other request.
         if !self.contains(id).await? {
             self.write(id, bytes).await?;
         }
         Ok(lease_end)
+    }
+
+    /// Writes the lease of the piece `id` and its recorded shape, and marks
+    /// the piece as being written until the returned guard is dropped.
+    /// Returns when the lease ends.
+    ///
+    /// The mark is what keeps a piece file from outliving its lease. A
+    /// lease may end before the bytes are written, if `expires_at` is
+    /// short and the upload slow. A sweep in that gap would find the lease
+    /// ended, delete bytes that are not there yet, and remove the lease;
+    /// the write would then finish and leave a file nothing points at. The
+    /// sweep skips marked pieces instead, so the lease outlives the write
+    /// and the next sweep deletes both. Marking happens under the lease
+    /// lock, which the sweep holds throughout, so a sweep either ran before
+    /// the lease was written or sees the mark.
+    async fn begin_put(
+        &self,
+        id: &PieceId,
+        bytes: &[u8],
+        expires_at: u64,
+    ) -> Result<(u64, WriteInProgress<'_>), StoreError> {
+        let group_hashes = match &self.bytes {
+            PieceBytes::Bucket(_) => Some(merkle::group_hashes(bytes)),
+            PieceBytes::Directory(_) => None,
+        };
+        let leases = self.leases.lock().await;
+        let writing = WriteInProgress::begin(&self.writing, *id);
+        let lease_end = leases.extend(id, expires_at)?;
+        leases.record_len(id, bytes.len() as u64)?;
+        if let Some(group_hashes) = &group_hashes {
+            leases.record_group_hashes(id, group_hashes)?;
+        }
+        Ok((lease_end, writing))
     }
 
     /// Makes the lease of `id` end no sooner than `expires_at`, and returns
@@ -252,7 +347,11 @@ impl PieceStore {
     /// how many there were.
     pub async fn remove_ended(&self, now: u64) -> Result<usize, StoreError> {
         let leases = self.leases.lock().await;
-        let ended = leases.ended(now)?;
+        let mut ended = leases.ended(now)?;
+        // A piece whose bytes are still being written is left for the next
+        // sweep; see `begin_put`.
+        let being_written = self.being_written();
+        ended.retain(|id| !being_written.contains(id));
         match &self.bytes {
             PieceBytes::Directory(directory) => directory.remove(&ended).await?,
             // A busy node ends thousands of leases a day; deleting them in
@@ -478,6 +577,78 @@ mod tests {
             store.get(&PieceId::of(&long), 150).await.unwrap(),
             Some(long)
         );
+    }
+
+    fn piece_files(directory: &tempfile::TempDir) -> usize {
+        std::fs::read_dir(directory.path().join("pieces"))
+            .unwrap()
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_sweep_between_the_lease_and_the_bytes_leaves_no_file_behind() {
+        let (directory, store) = store().await;
+        let bytes = b"slow piece".to_vec();
+        let id = PieceId::of(&bytes);
+
+        // The lease is written and has ended by the time of the sweep, but
+        // the bytes are not down yet.
+        let (_, writing) = store.begin_put(&id, &bytes, 100).await.unwrap();
+        assert_eq!(store.remove_ended(150).await.unwrap(), 0);
+        store.write(&id, &bytes).await.unwrap();
+        drop(writing);
+
+        assert_eq!(store.remove_ended(150).await.unwrap(), 1);
+        assert_eq!(piece_files(&directory), 0);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_upload_does_not_stop_the_sweep_for_good() {
+        let (_directory, store) = store().await;
+        let bytes = b"abandoned piece".to_vec();
+        let id = PieceId::of(&bytes);
+
+        let (_, writing) = store.begin_put(&id, &bytes, 100).await.unwrap();
+        drop(writing);
+
+        assert_eq!(store.remove_ended(150).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lease_without_bytes_after_a_crash_is_swept() {
+        let (directory, store) = store().await;
+        let bytes = b"piece".to_vec();
+        let id = PieceId::of(&bytes);
+        // The node stops after the lease and before the bytes.
+        store.begin_put(&id, &bytes, 100).await.unwrap();
+        drop(store);
+
+        let store = PieceStore::open(directory.path()).await.unwrap();
+
+        assert_eq!(store.get(&id, 50).await.unwrap(), None);
+        assert_eq!(store.remove_ended(150).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn opening_deletes_piece_files_without_a_lease() {
+        let (directory, store) = store().await;
+        let kept = b"leased piece".to_vec();
+        let orphan = b"orphaned piece".to_vec();
+        let orphan_id = PieceId::of(&orphan);
+        store.put(&PieceId::of(&kept), &kept, 1_000).await.unwrap();
+        store.put(&orphan_id, &orphan, 1_000).await.unwrap();
+        drop(store);
+        // The lease table loses the lease, as when it is restored from an
+        // older copy.
+        let leases = LeaseTable::open(&directory.path().join("leases.sqlite3")).unwrap();
+        leases.remove(&orphan_id).unwrap();
+        drop(leases);
+
+        let store = PieceStore::open(directory.path()).await.unwrap();
+
+        assert_eq!(piece_files(&directory), 1);
+        assert_eq!(store.get(&PieceId::of(&kept), 0).await.unwrap(), Some(kept));
+        assert_eq!(store.stored_bytes().await.unwrap(), 12);
     }
 
     #[tokio::test]
