@@ -4,7 +4,6 @@
 	import ChartBarIcon from 'phosphor-svelte/lib/ChartBarIcon';
 	import CoinsIcon from 'phosphor-svelte/lib/CoinsIcon';
 	import HouseIcon from 'phosphor-svelte/lib/HouseIcon';
-	import RocketIcon from 'phosphor-svelte/lib/RocketIcon';
 	import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
 	import UserIcon from 'phosphor-svelte/lib/UserIcon';
 
@@ -18,11 +17,13 @@
 
 	const sections: NavItem[] = [
 		{ label: 'Overview', href: resolve('/(app)'), icon: HouseIcon },
-		{ label: 'Onboarding', href: resolve('/(app)/onboarding'), icon: RocketIcon },
 		{ label: 'Earnings', href: resolve('/(app)/earnings'), icon: CoinsIcon },
 		{ label: 'Activity', href: resolve('/(app)/activity'), icon: ChartBarIcon },
 		{ label: 'Account', href: resolve('/(app)/account'), icon: UserIcon }
 	];
+
+	// The setup wizard is a focused flow, so it has no navigation bar.
+	let onboarding = $derived(page.route.id === '/(app)/onboarding');
 
 	let signingOut = $state(false);
 	let signOutError = $state<string | null>(null);
@@ -44,7 +45,7 @@
 	}
 </script>
 
-<div class="mx-auto flex min-h-dvh w-full max-w-3xl flex-col gap-4 px-4 pt-3 pb-28">
+<div class="mx-auto flex min-h-dvh w-full max-w-3xl flex-col gap-4 px-4 pt-3 {onboarding ? 'pb-6' : 'pb-28'}">
 	<header class="flex items-center justify-between gap-3">
 		<span class="text-sm font-medium text-muted">Node dashboard</span>
 		<Button variant="ghost" size="sm" icon={SignOutIcon} onclick={signOut} disabled={signingOut}>
@@ -60,7 +61,9 @@
 	</main>
 </div>
 
-<!-- Fixed to the bottom on every screen size; on a wide screen the bar stays a centred pill. -->
-<div class="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-xl">
-	<NavBar items={sections} current={page.url.pathname} />
-</div>
+{#if !onboarding}
+	<!-- Fixed to the bottom on every screen size; on a wide screen the bar stays a centred pill. -->
+	<div class="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-xl">
+		<NavBar items={sections} current={page.url.pathname} />
+	</div>
+{/if}

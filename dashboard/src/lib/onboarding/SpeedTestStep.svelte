@@ -4,10 +4,13 @@
 	 * the minimum upload speed the wizard stops here, says why, and offers the
 	 * test again.
 	 */
+	import { Button, Card, LoadingSpinner } from '@neoworks-dev/ui';
+
 	import { runSpeedTest, type OnboardingStatus } from '../api.ts';
 	import Countdown from '../Countdown.svelte';
 	import { describeFailure } from '../failure.ts';
-	import { formatBitsPerSecond, formatDateTime, formatWait } from '../format.ts';
+	import { formatBitsPerSecond, formatWait } from '../format.ts';
+	import Figure from './Figure.svelte';
 
 	let {
 		status,
@@ -50,95 +53,64 @@
 	}
 </script>
 
-<section class="card" aria-labelledby="speed-test-heading">
-	<h2 id="speed-test-heading">Measure your connection</h2>
-	<p>
-		The network stores pieces of other people's files on your node and sends them back when they
-		are read, so what matters is how fast your node can <strong>upload</strong>. Your node and its
-		coordinator send each other a few megabytes and time it. Only the speed is looked at, not what
-		else your connection is used for.
-	</p>
-	<p>
-		To go on, your upload has to reach
-		<strong>{formatBitsPerSecond(status.minimum_upload_bits_per_second)}</strong>. Download is
-		measured too, but only to show you.
-	</p>
+<Card surface="elevated" padding="lg">
+	<div class="flex flex-col gap-5">
+		<h2 class="text-xl font-semibold text-default">Test your connection</h2>
 
-	{#if lastTest !== null && !running}
-		<div class="result" class:failed={!lastTest.passed}>
-			<div class="card-grid">
-				<div class="figure">
-					<span class="label">Upload</span>
-					<span class="value">
-						{lastTest.upload_bits_per_second === null
-							? 'Not measured'
-							: formatBitsPerSecond(lastTest.upload_bits_per_second)}
-					</span>
-				</div>
-				<div class="figure">
-					<span class="label">Download</span>
-					<span class="value">
-						{lastTest.download_bits_per_second === null
-							? 'Not measured'
-							: formatBitsPerSecond(lastTest.download_bits_per_second)}
-					</span>
-				</div>
-			</div>
-			<p class="small muted">Measured {formatDateTime(lastTest.measured_at)}.</p>
-			{#if !lastTest.passed}
-				<p class="notice warning" role="status">{lastTest.message}</p>
-			{/if}
-		</div>
-	{/if}
-
-	{#if running}
-		<div class="waiting" role="status">
-			<div class="bar indeterminate"><div class="bar-fill"></div></div>
-			<p>
-				Measuring… {formatWait(secondsRunning)} so far. This takes up to two minutes. Keep this
-				page open until it is done.
-			</p>
-		</div>
-	{/if}
-
-	{#if waitUntil !== null}
-		<p class="notice warning" role="alert">
-			{errorMessage}<br />
-			You can measure again in
-			<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
-		</p>
-	{:else if errorMessage !== null}
-		<p class="notice error" role="alert">{errorMessage}</p>
-	{/if}
-
-	<button type="button" onclick={measure} disabled={running || waitUntil !== null}>
 		{#if running}
-			Measuring…
-		{:else if lastTest === null}
-			Run the speed test
+			<div class="flex flex-col gap-1">
+				<div class="flex items-center gap-3 text-sm text-default">
+					<LoadingSpinner size={20} label="Measuring" />
+					<span>Measuring… {formatWait(secondsRunning)}</span>
+				</div>
+				<p class="text-xs text-muted">Keep this page open.</p>
+			</div>
+		{:else if lastTest !== null}
+			<div class="grid grid-cols-2 gap-4">
+				<Figure
+					label="Upload"
+					value={lastTest.upload_bits_per_second === null
+						? 'Not measured'
+						: formatBitsPerSecond(lastTest.upload_bits_per_second)}
+					detail={lastTest.passed
+						? undefined
+						: `Needs ${formatBitsPerSecond(status.minimum_upload_bits_per_second)}`}
+					problem={!lastTest.passed}
+				/>
+				<Figure
+					label="Download"
+					value={lastTest.download_bits_per_second === null
+						? 'Not measured'
+						: formatBitsPerSecond(lastTest.download_bits_per_second)}
+				/>
+			</div>
+			{#if !lastTest.passed}
+				<p class="text-sm text-amber" role="status">{lastTest.message}</p>
+			{/if}
 		{:else}
-			Run it again
+			<Figure
+				label="Upload needed"
+				value={formatBitsPerSecond(status.minimum_upload_bits_per_second)}
+			/>
 		{/if}
-	</button>
-</section>
 
-<style>
-	.result {
-		display: flex;
-		flex-direction: column;
-		gap: 0.5rem;
-		padding: 1rem;
-		border: 1px solid var(--border);
-		border-radius: 0.5rem;
-	}
+		{#if waitUntil !== null}
+			<p class="text-sm text-amber" role="alert">
+				Try again in
+				<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
+			</p>
+		{:else if errorMessage !== null}
+			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+		{/if}
 
-	.result.failed {
-		border-color: var(--warning);
-	}
-
-	.waiting {
-		display: flex;
-		flex-direction: column;
-		gap: 0.5rem;
-	}
-</style>
+		<Button variant="primary" full onclick={measure} disabled={running || waitUntil !== null}>
+			{#if running}
+				Measuring…
+			{:else if lastTest === null}
+				Run speed test
+			{:else}
+				Run again
+			{/if}
+		</Button>
+	</div>
+</Card>

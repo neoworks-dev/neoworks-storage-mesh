@@ -4,6 +4,7 @@
 	 * the NeoWorks account and choose the space. The node says which step
 	 * comes next, so a reload resumes where the operator left off.
 	 */
+	import { Button, LoadingSpinner } from '@neoworks-dev/ui';
 	import { onMount } from 'svelte';
 
 	import { getOnboarding, type OnboardingStatus } from '#lib/api.ts';
@@ -57,27 +58,24 @@
 </script>
 
 <svelte:head>
-	<title>Onboarding · Node dashboard</title>
+	<title>Set up your node · Node dashboard</title>
 </svelte:head>
 
-<div class="page">
-	<div class="page-header">
-		<h1>Onboarding</h1>
-		<p class="muted">Measure your connection, link your NeoWorks account and choose the space to offer.</p>
-	</div>
-
+<div class="flex flex-col gap-5">
 	{#if loadError !== null}
-		<p class="notice error" role="alert">{loadError}</p>
-		<button type="button" class="secondary" onclick={load}>Try again</button>
+		<p class="text-sm text-red" role="alert">{loadError}</p>
+		<Button full onclick={load}>Try again</Button>
 	{:else if status === null || view === null}
-		<p class="muted">Loading…</p>
+		<div class="flex justify-center py-12">
+			<LoadingSpinner />
+		</div>
 	{:else}
 		<StepIndicator steps={wizardSteps(view)} />
 
 		{#if view === 'speed_test'}
 			<SpeedTestStep {status} onstatus={takeSpeedTest} />
 		{:else if view === 'estimate'}
-			<EstimateStep {status} bind:bytes={spaceBytes} oncontinue={() => (estimateOpen = false)} />
+			<EstimateStep bind:bytes={spaceBytes} oncontinue={() => (estimateOpen = false)} />
 		{:else if view === 'account'}
 			<AccountStep onstatus={takeStatus} />
 		{:else if view === 'space'}

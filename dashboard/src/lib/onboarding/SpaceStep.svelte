@@ -3,9 +3,10 @@
 	 * Step four: choose how much space to offer. It starts from the size the
 	 * estimate step tried, which the page passes in as `bytes`.
 	 */
+	import { Button, Card } from '@neoworks-dev/ui';
+
 	import { chooseSpace, type OnboardingStatus } from '../api.ts';
 	import { describeFailure } from '../failure.ts';
-	import { formatBytes } from '../format.ts';
 	import SpaceInput from './SpaceInput.svelte';
 
 	let {
@@ -20,7 +21,7 @@
 		event.preventDefault();
 		errorMessage = null;
 		if (bytes === null) {
-			errorMessage = 'Enter how much space to offer, more than zero.';
+			errorMessage = 'Enter more than zero.';
 			return;
 		}
 
@@ -37,26 +38,18 @@
 	}
 </script>
 
-<section class="card" aria-labelledby="space-heading">
-	<h2 id="space-heading">Choose your space</h2>
-	<p>
-		Choose how much disk space your node offers to the network. It is the most the node will fill
-		with other people's encrypted pieces, and you can change it later on the Overview page.
-	</p>
+<Card surface="elevated" padding="lg">
+	<form onsubmit={save} class="flex flex-col gap-5">
+		<h2 class="text-xl font-semibold text-default">Choose your space</h2>
 
-	<form onsubmit={save}>
-		<label>
-			Space to offer
-			<SpaceInput bind:bytes />
-			{#if bytes !== null}
-				<span class="hint">{formatBytes(bytes)} of disk space on the machine the node runs on.</span>
-			{/if}
-		</label>
+		<SpaceInput bind:bytes label="Space to offer" />
 
 		{#if errorMessage !== null}
-			<p class="notice error" role="alert">{errorMessage}</p>
+			<p class="text-sm text-red" role="alert">{errorMessage}</p>
 		{/if}
 
-		<button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Offer this space'}</button>
+		<Button type="submit" variant="primary" full disabled={saving}>
+			{saving ? 'Saving…' : 'Offer space'}
+		</Button>
 	</form>
-</section>
+</Card>

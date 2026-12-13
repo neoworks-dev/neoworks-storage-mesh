@@ -4,6 +4,8 @@
 	 * The node opens the account with the password, links itself to it and
 	 * keeps the account's key, not the password.
 	 */
+	import { Button, Card } from '@neoworks-dev/ui';
+
 	import {
 		ApiError,
 		getSession,
@@ -12,6 +14,7 @@
 		type OnboardingStatus
 	} from '../api.ts';
 	import { describeFailure } from '../failure.ts';
+	import TextField from '../TextField.svelte';
 
 	let { onstatus }: { onstatus: (status: OnboardingStatus) => void } = $props();
 
@@ -57,38 +60,34 @@
 	}
 </script>
 
-<section class="card" aria-labelledby="account-heading">
-	<h2 id="account-heading">Link your NeoWorks account</h2>
-	<p>
-		Sign in with the email and password of your NeoWorks account. This links the node to the
-		account, so the tokens it earns are credited there.
-	</p>
-	<p class="muted small">
-		Your node opens the account with your password once, to check it is yours. The password is not
-		kept. The node stores the account's key in its data directory, readable only by the node, so
-		that this dashboard can show how your account's files are doing. The node only reads the
-		account: it does not save files, renew them or spend tokens.
-	</p>
+<Card surface="elevated" padding="lg">
+	<form onsubmit={signIn} class="flex flex-col gap-5">
+		<div class="flex flex-col gap-1">
+			<h2 class="text-xl font-semibold text-default">Link your NeoWorks account</h2>
+			<p class="text-sm text-muted">Earnings go to this account.</p>
+		</div>
 
-	<form onsubmit={signIn}>
-		<label>
-			Email
-			<input type="email" bind:value={email} autocomplete="username" required />
-		</label>
-
-		<label>
-			Password
-			<input type="password" bind:value={password} autocomplete="current-password" required />
-			<span class="hint">The password of your NeoWorks account, not of this dashboard.</span>
-		</label>
+		<TextField
+			label="Email"
+			type="email"
+			bind:value={email}
+			autocomplete="username"
+			required
+		/>
+		<TextField
+			label="Password"
+			type="password"
+			bind:value={password}
+			autocomplete="current-password"
+			required
+		/>
 
 		{#if errorMessage !== null}
-			<p class="notice error" role="alert">{errorMessage}</p>
-		{/if}
-		{#if busy}
-			<p class="muted" role="status">Signing in. This can take a few seconds.</p>
+			<p class="text-sm text-red" role="alert">{errorMessage}</p>
 		{/if}
 
-		<button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in and link the node'}</button>
+		<Button type="submit" variant="primary" full disabled={busy}>
+			{busy ? 'Linking…' : 'Link account'}
+		</Button>
 	</form>
-</section>
+</Card>

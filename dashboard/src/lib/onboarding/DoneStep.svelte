@@ -1,5 +1,9 @@
 <script lang="ts">
-	/** The last screen: what was set up, and where to go from here. */
+	/** The last screen: what was set up, and the way on to the Overview. */
+	import { Button, Card, IconCircle, ListRow } from '@neoworks-dev/ui';
+	import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
+
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 
 	import type { OnboardingStatus } from '../api.ts';
@@ -8,56 +12,36 @@
 	let { status }: { status: OnboardingStatus } = $props();
 
 	let speedTest = $derived(status.speed_test);
+
+	/** The measured speeds as one value, such as `42 Mbit/s up, 80 Mbit/s down`. */
+	let connection = $derived.by(() => {
+		if (speedTest?.upload_bits_per_second == null) {
+			return 'Not measured';
+		}
+		const upload = `${formatBitsPerSecond(speedTest.upload_bits_per_second)} up`;
+		if (speedTest.download_bits_per_second == null) {
+			return upload;
+		}
+		return `${upload}, ${formatBitsPerSecond(speedTest.download_bits_per_second)} down`;
+	});
 </script>
 
-<section class="card" aria-labelledby="done-heading">
-	<h2 id="done-heading">Your node is set up</h2>
-	<p>It is offering space to the network, and what it earns goes to your NeoWorks account.</p>
-
-	<dl class="facts">
-		<div>
-			<dt>Connection</dt>
-			<dd>
-				{#if speedTest?.upload_bits_per_second != null}
-					{formatBitsPerSecond(speedTest.upload_bits_per_second)} up{#if speedTest.download_bits_per_second != null},
-						{formatBitsPerSecond(speedTest.download_bits_per_second)} down{/if}
-				{:else}
-					Not measured
-				{/if}
-			</dd>
+<Card surface="elevated" padding="lg">
+	<div class="flex flex-col gap-5">
+		<div class="flex items-center gap-3">
+			<IconCircle icon={CheckIcon} tone="green" />
+			<h2 class="text-xl font-semibold text-default">Your node is set up</h2>
 		</div>
-		<div>
-			<dt>Account</dt>
-			<dd>{status.account_email ?? 'Linked'}</dd>
-		</div>
-		<div>
-			<dt>Space offered</dt>
-			<dd>{status.offered_bytes === null ? 'Not set' : formatBytes(status.offered_bytes)}</dd>
-		</div>
-	</dl>
 
-	<p class="muted small">
-		A new node starts earning once users store pieces on it, so the first earnings can take a
-		while to show.
-	</p>
+		<div class="flex flex-col gap-2">
+			<ListRow title={connection} subtitle="Connection" />
+			<ListRow title={status.account_email ?? 'Linked'} subtitle="Account" />
+			<ListRow
+				title={status.offered_bytes === null ? 'Not set' : formatBytes(status.offered_bytes)}
+				subtitle="Space offered"
+			/>
+		</div>
 
-	<div class="links">
-		<a class="button" href={resolve('/(app)')}>Go to the Overview</a>
-		<a class="button secondary" href={resolve('/(app)/earnings')}>See earnings</a>
+		<Button variant="primary" full onclick={() => goto(resolve('/(app)'))}>Open overview</Button>
 	</div>
-</section>
-
-<style>
-	.links {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.5rem;
-	}
-
-	/* The links look like the buttons they sit beside. */
-	a.button.secondary {
-		background: transparent;
-		color: var(--text);
-		border-color: var(--border);
-	}
-</style>
+</Card>

@@ -4,15 +4,12 @@
 	 * here is only a question to the coordinator's prices, and the space is
 	 * chosen for real in the last step, which starts from this size.
 	 */
-	import { getOnboardingEstimate, type OnboardingEstimate, type OnboardingStatus } from '../api.ts';
+	import { Button, Card, LoadingSpinner } from '@neoworks-dev/ui';
+
+	import { getOnboardingEstimate, type OnboardingEstimate } from '../api.ts';
 	import { describeFailure } from '../failure.ts';
-	import {
-		formatBitsPerSecond,
-		formatBytes,
-		formatClass,
-		formatEuros,
-		formatPricePerTb
-	} from '../format.ts';
+	import { formatClass, formatEuros, formatPricePerTb } from '../format.ts';
+	import Figure from './Figure.svelte';
 	import SpaceInput from './SpaceInput.svelte';
 
 	/**
@@ -23,16 +20,13 @@
 	const ESTIMATE_DELAY_MS = 300;
 
 	let {
-		status,
 		bytes = $bindable(null),
 		oncontinue
-	}: { status: OnboardingStatus; bytes: number | null; oncontinue: () => void } = $props();
+	}: { bytes: number | null; oncontinue: () => void } = $props();
 
 	let estimate = $state<OnboardingEstimate | null>(null);
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
-
-	let upload = $derived(status.speed_test?.upload_bits_per_second ?? null);
 
 	// Asks again whenever the size changes. Answers come back in any order, so
 	// an answer for a size that was typed over since is dropped.
@@ -67,77 +61,61 @@
 	});
 </script>
 
-<section class="card" aria-labelledby="estimate-heading">
-	<h2 id="estimate-heading">What your node could earn</h2>
-	<p>
-		{#if upload !== null}
-			Your upload of <strong>{formatBitsPerSecond(upload)}</strong> passed.
-		{:else}
-			Your speed test passed.
+<Card surface="elevated" padding="lg">
+	<div class="flex flex-col gap-5">
+		<h2 class="text-xl font-semibold text-default">What you could earn</h2>
+
+		<SpaceInput bind:bytes label="Space" />
+
+		{#if bytes === null}
+			<p class="text-sm text-muted">Enter more than zero.</p>
 		{/if}
-		Try different amounts of space to see what the coordinator would pay for them. Nothing is chosen
-		yet.
-	</p>
 
-	<label>
-		Space to try
-		<SpaceInput bind:bytes />
-	</label>
+		{#if errorMessage !== null}
+			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+		{/if}
 
-	{#if bytes === null}
-		<p class="muted">Enter an amount of space above zero.</p>
-	{/if}
-
-	{#if errorMessage !== null}
-		<p class="notice error" role="alert">{errorMessage}</p>
-	{/if}
-
-	{#if estimate !== null}
-		<div class="estimate" class:stale={loading} aria-live="polite">
-			{#if estimate.class === null}
-				<p class="notice warning">{estimate.assumptions}</p>
-			{:else}
-				<div class="card-grid">
-					<div class="figure">
-						<span class="label">Likely price class</span>
-						<span class="value">{formatClass(estimate.class)}</span>
-						{#if estimate.tokens_per_tb_month !== null}
-							<span class="small muted">{formatPricePerTb(estimate.tokens_per_tb_month)}</span>
-						{/if}
-					</div>
-					<div class="figure">
-						<span class="label">
-							Per month{estimate.offered_bytes === null
-								? ''
-								: `, if ${formatBytes(estimate.offered_bytes)} fills up`}
-						</span>
-						<span class="value">
-							{estimate.estimated_microtokens_per_month_if_full === null
+		{#if estimate !== null}
+			<!-- The old answer stays while a new one is on its way, but fades. -->
+			<div
+				class="flex flex-col gap-4 transition-opacity duration-base {loading ? 'opacity-50' : ''}"
+				aria-live="polite"
+			>
+				{#if estimate.class === null}
+					<p class="text-sm text-amber">{estimate.assumptions}</p>
+				{:else}
+					<div class="grid grid-cols-2 gap-4">
+						<Figure
+							label="Price class"
+							value={formatClass(estimate.class)}
+							detail={estimate.tokens_per_tb_month === null
+								? undefined
+								: formatPricePerTb(estimate.tokens_per_tb_month)}
+						/>
+						<Figure
+							label="Per month if full"
+							value={estimate.estimated_microtokens_per_month_if_full === null
 								? 'No estimate'
 								: formatEuros(estimate.estimated_microtokens_per_month_if_full)}
-						</span>
+						/>
 					</div>
-				</div>
-				<p class="small">{estimate.assumptions}</p>
-			{/if}
-			<p class="small muted">{estimate.note}</p>
-		</div>
-	{:else if loading}
-		<p class="muted" role="status">Asking the coordinator for its prices…</p>
-	{/if}
+				{/if}
+				<details class="text-sm text-muted">
+					<summary class="cursor-pointer">Details</summary>
+					<div class="mt-2 flex flex-col gap-2 text-xs">
+						{#if estimate.class !== null}
+							<p>{estimate.assumptions}</p>
+						{/if}
+						<p>{estimate.note}</p>
+					</div>
+				</details>
+			</div>
+		{:else if loading}
+			<div class="flex justify-center">
+				<LoadingSpinner size={20} label="Asking for prices" />
+			</div>
+		{/if}
 
-	<button type="button" onclick={oncontinue}>Continue to your account</button>
-</section>
-
-<style>
-	.estimate {
-		display: flex;
-		flex-direction: column;
-		gap: 0.75rem;
-	}
-
-	/* The old answer stays while a new one is on its way, but fades. */
-	.estimate.stale {
-		opacity: 0.55;
-	}
-</style>
+		<Button variant="primary" full onclick={oncontinue}>Continue</Button>
+	</div>
+</Card>
