@@ -23,3 +23,39 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # The Rust job above must run on every change, so the dashboard's filter
+  # lives in this job rather than in the `on:` paths of the whole workflow.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      dashboard: ${{ steps.filter.outputs.dashboard }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            dashboard:
+              - 'dashboard/**'
+              - '.github/workflows/ci.yml'
+
+  dashboard:
+    needs: changes
+    if: needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v5
+      # SvelteKit 3 needs Node.js 22.17 or later.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.17'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
