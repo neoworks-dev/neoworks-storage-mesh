@@ -22,6 +22,9 @@ pub struct CoordinatorSettings {
     pub max_record_age: Duration,
     /// How often every node's upload bandwidth is measured.
     pub speed_test_interval: Duration,
+    /// How long a node waits between asking for a speed test of its own, for
+    /// its upload and again for its download, while its operator sets it up.
+    pub node_speed_test_gap: Duration,
     /// The span a node's bandwidth is the median of its speed tests over.
     pub bandwidth_window: Duration,
     /// How long a node must not answer before it counts as lost for good.
@@ -90,6 +93,7 @@ impl Default for CoordinatorSettings {
             publish_interval: Duration::from_secs(60 * 60),
             uptime_window: Duration::from_secs(24 * 60 * 60),
             speed_test_interval: Duration::from_secs(60 * 60),
+            node_speed_test_gap: Duration::from_secs(60),
             bandwidth_window: Duration::from_secs(7 * 24 * 60 * 60),
             lost_after: Duration::from_secs(7 * 24 * 60 * 60),
             loss_window: Duration::from_secs(90 * 24 * 60 * 60),

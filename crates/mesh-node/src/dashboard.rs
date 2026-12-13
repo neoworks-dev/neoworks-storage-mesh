@@ -18,6 +18,9 @@
 //! What the node earned and what it would earn are the coordinator's to say,
 //! so the dashboard asks it ([`own_earnings`](crate::own_earnings),
 //! [`own_price`](crate::own_price)) and keeps its answers for a while.
+//!
+//! Setting a node up, from its speed test to the operator's account and the
+//! space it offers, is [`dashboard_onboarding`](crate::dashboard_onboarding).
 
 use std::io;
 use std::path::PathBuf;
@@ -46,8 +49,10 @@ use crate::dashboard_api::{
 use crate::dashboard_auth::{AuthError, DashboardAuth};
 use crate::dashboard_files;
 use crate::dashboard_hosts::AllowedHosts;
+use crate::dashboard_onboarding::{self, CoordinatorLink, Onboarding, OnboardingSettings};
 use crate::dashboard_sessions::SESSION_SECONDS;
 use crate::offered_capacity::OfferedCapacity;
+use crate::operator_email::OperatorEmail;
 use crate::own_earnings::{EarningsError, OwnEarnings};
 use crate::own_price::OwnPrice;
 use crate::piece_store::PieceStore;
@@ -81,6 +86,13 @@ pub struct DashboardSettings {
     pub allowed_hosts: Vec<String>,
     /// How hard the password is stretched when it is set.
     pub password_kdf: KdfParams,
+    /// The email of the account the node's earnings go to, shared with the
+    /// node's registration so that signing in on the dashboard changes the
+    /// account the node registers for. Without one the dashboard keeps its
+    /// own in the data directory, which registration does not see.
+    pub operator_email: Option<Arc<OperatorEmail>>,
+    /// What onboarding asks of the node, and how.
+    pub onboarding: OnboardingSettings,
 }
 
 impl DashboardSettings {
@@ -100,21 +112,25 @@ impl DashboardSettings {
             coordinator: None,
             allowed_hosts: Vec::new(),
             password_kdf: KdfParams::DEFAULT,
+            operator_email: None,
+            onboarding: OnboardingSettings::default(),
         }
     }
 }
 
 /// What every request handler of the dashboard needs.
 #[derive(Clone)]
-struct Dashboard {
+pub(crate) struct Dashboard {
     auth: Arc<DashboardAuth>,
-    store: Arc<PieceStore>,
-    offered_capacity: Arc<OfferedCapacity>,
+    pub(crate) store: Arc<PieceStore>,
+    pub(crate) offered_capacity: Arc<OfferedCapacity>,
     allowed_hosts: Arc<AllowedHosts>,
     /// The node's price at its coordinator, when it has one.
     price: Option<Arc<OwnPrice>>,
     /// The node's earnings at its coordinator, when it has one.
     earnings: Option<Arc<OwnEarnings>>,
+    /// How far the operator got with setting the node up.
+    pub(crate) onboarding: Arc<Onboarding>,
     started_at: Instant,
 }
 
@@ -137,17 +153,34 @@ pub(crate) async fn serve(
         .build()
         .map_err(io::Error::other)?;
     let node_id = NodeId::of(&key.verifying_key().to_bytes());
-    let (price, earnings) = match settings.coordinator {
-        Some(coordinator) => (
-            Some(Arc::new(OwnPrice::new(
-                coordinator.clone(),
-                node_id,
-                http.clone(),
-            ))),
-            Some(Arc::new(OwnEarnings::new(coordinator, key, http))),
-        ),
-        None => (None, None),
+    let operator_email = match settings.operator_email {
+        Some(operator_email) => operator_email,
+        None => Arc::new(OperatorEmail::open(&settings.data_directory, None)?),
     };
+    let (price, earnings, coordinator_link) = match settings.coordinator {
+        Some(coordinator) => {
+            let price = Arc::new(OwnPrice::new(coordinator.clone(), node_id, http.clone()));
+            let link = CoordinatorLink::new(
+                coordinator.clone(),
+                key.clone(),
+                price.clone(),
+                http.clone(),
+            );
+            (
+                Some(price),
+                Some(Arc::new(OwnEarnings::new(coordinator, key, http))),
+                Some(link),
+            )
+        }
+        None => (None, None, None),
+    };
+    let onboarding = Onboarding::open(
+        &settings.data_directory,
+        settings.onboarding,
+        operator_email,
+        coordinator_link,
+    )
+    .map_err(io::Error::other)?;
     let dashboard = Dashboard {
         auth: Arc::new(auth),
         store,
@@ -155,6 +188,7 @@ pub(crate) async fn serve(
         allowed_hosts: Arc::new(AllowedHosts::new(&settings.allowed_hosts)),
         price,
         earnings,
+        onboarding: Arc::new(onboarding),
         started_at: Instant::now(),
     };
     axum::serve(listener, router(dashboard, settings.files_directory)).await
@@ -170,6 +204,7 @@ fn router(dashboard: Dashboard, files_directory: PathBuf) -> Router {
         .route(SETTINGS_ROUTE, get(get_settings).put(put_settings))
         .route(EARNINGS_ROUTE, get(get_earnings))
         .route(RETURNS_ROUTE, get(get_returns))
+        .merge(dashboard_onboarding::routes())
         // Paths under `/api/` that are not routes above are errors, not pages
         // of the frontend, which a fetch would otherwise take for JSON.
         .route("/api", any(api_not_found))
@@ -214,7 +249,7 @@ async fn require_known_host(
 
 /// A request that carries a valid session. Handlers that take it refuse
 /// everyone else with `401 Unauthorized` before they run.
-struct SignedIn;
+pub(crate) struct SignedIn;
 
 impl FromRequestParts<Dashboard> for SignedIn {
     type Rejection = ApiFailure;
@@ -333,12 +368,22 @@ async fn put_settings(
     State(dashboard): State<Dashboard>,
     Json(update): Json<SettingsUpdate>,
 ) -> Result<Json<OperatorSettings>, ApiFailure> {
+    Ok(Json(
+        change_capacity(&dashboard, update.capacity_bytes).await?,
+    ))
+}
+
+/// Offers `capacity_bytes` from now on, unless pieces already take more.
+pub(crate) async fn change_capacity(
+    dashboard: &Dashboard,
+    capacity_bytes: u64,
+) -> Result<OperatorSettings, ApiFailure> {
     let used_bytes = dashboard.store.stored_bytes().await?;
     // Pieces that are stored hold users' data until their leases end, so
     // offering less than they take would promise space the node has already
     // given away. Pieces may arrive between this check and the change; the
     // node enforces no limit on them either way.
-    if update.capacity_bytes < used_bytes {
+    if capacity_bytes < used_bytes {
         return Err(ApiFailure::new(
             StatusCode::CONFLICT,
             &format!(
@@ -346,11 +391,11 @@ async fn put_settings(
             ),
         ));
     }
-    dashboard.offered_capacity.set(update.capacity_bytes)?;
-    Ok(Json(OperatorSettings {
-        capacity_bytes: Some(update.capacity_bytes),
+    dashboard.offered_capacity.set(capacity_bytes)?;
+    Ok(OperatorSettings {
+        capacity_bytes: Some(capacity_bytes),
         used_bytes,
-    }))
+    })
 }
 
 /// `GET /api/earnings`: what the coordinator says the node earned.
@@ -439,7 +484,7 @@ fn session_cookie(session_id: &str, max_age_seconds: u64) -> String {
 
 /// A request the API refused, with a status code and words for the person at
 /// the dashboard.
-struct ApiFailure {
+pub(crate) struct ApiFailure {
     status: StatusCode,
     message: String,
     /// Seconds to wait, for `429 Too Many Requests`.
@@ -447,11 +492,20 @@ struct ApiFailure {
 }
 
 impl ApiFailure {
-    fn new(status: StatusCode, message: &str) -> Self {
+    pub(crate) fn new(status: StatusCode, message: &str) -> Self {
         ApiFailure {
             status,
             message: message.to_string(),
             retry_after_seconds: None,
+        }
+    }
+
+    /// A `429 Too Many Requests` that tells the page to wait.
+    pub(crate) fn too_many_requests(message: &str, retry_after_seconds: u64) -> Self {
+        ApiFailure {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: message.to_string(),
+            retry_after_seconds: Some(retry_after_seconds),
         }
     }
 }

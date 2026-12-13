@@ -22,6 +22,7 @@ pub mod prices;
 pub mod protocol;
 pub mod sign_in;
 pub mod signed;
+pub mod speed_test;
 pub mod tabs;
 pub mod tokens;
 

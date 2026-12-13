@@ -1,7 +1,8 @@
 //! The coordinator's HTTP interface: nodes register, name their operator and
 //! ask what they earned, clients fetch the node list and the prices and
 //! register chunks for repair ([`chunk_routes`]), people sign up and sign in
-//! ([`sign_in_routes`]),
+//! ([`sign_in_routes`]), new nodes ask for a speed test
+//! ([`node_speed_test_routes`]),
 //! they find each other's mailbox keys ([`mailbox_key_routes`]), and web
 //! pages reach nodes through the gateway ([`gateway`]).
 
@@ -28,6 +29,7 @@ use crate::earnings::{Earnings, Linked};
 use crate::gateway;
 use crate::mailbox_key_routes;
 use crate::mailbox_keys::MailboxKeys;
+use crate::node_speed_test_routes::{self, AskLimit};
 use crate::price_book::LatestPrices;
 use crate::probe::answers_as;
 use crate::publish::LatestSnapshot;
@@ -64,6 +66,16 @@ pub struct Coordinator {
     pub monthly_allowance: u64,
     /// The nodes the coordinator runs, which take allowance tokens.
     pub own_nodes: Arc<Vec<NodeId>>,
+    /// Held while one node's speed test is timed, by the hourly round and by
+    /// nodes that ask for a test, so only one runs at a time.
+    pub speed_test_lane: Arc<Mutex<()>>,
+    /// Times speed tests; without a timeout, since `measure` keeps its own
+    /// deadline and `http` gives up after seconds.
+    pub speed_test_http: reqwest::Client,
+    /// When nodes last asked to have their upload timed.
+    pub upload_test_asks: Arc<AskLimit>,
+    /// When nodes last asked to time their download.
+    pub download_test_asks: Arc<AskLimit>,
 }
 
 /// The router of `coordinator`.
@@ -74,6 +86,7 @@ pub fn router(coordinator: Coordinator) -> Router {
         .route(EARNINGS_ROUTE, post(node_earnings))
         .route(NODE_LIST_ROUTE, get(node_list))
         .route(PRICES_ROUTE, get(prices))
+        .merge(node_speed_test_routes::routes())
         .merge(sign_in_routes::routes())
         .merge(token_routes::routes())
         .merge(chunk_routes::routes())

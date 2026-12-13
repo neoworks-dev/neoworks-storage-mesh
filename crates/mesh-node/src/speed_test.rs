@@ -16,7 +16,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use mesh_core::protocol::{SPEED_TEST_BYTES, SPEED_TEST_ROUTE};
+#[cfg(test)]
+use mesh_core::protocol::SPEED_TEST_BYTES;
+use mesh_core::protocol::SPEED_TEST_ROUTE;
+use mesh_core::speed_test::speed_test_body;
 
 use crate::routes::Node;
 
@@ -37,12 +40,8 @@ pub(crate) struct SpeedTests {
 
 impl SpeedTests {
     pub(crate) fn new() -> Self {
-        let mut body = vec![0; SPEED_TEST_BYTES];
-        blake3::Hasher::new_derive_key("neoworks-mesh speed test v1")
-            .finalize_xof()
-            .fill(&mut body);
         SpeedTests {
-            body: Bytes::from(body),
+            body: Bytes::from(speed_test_body()),
             started: Mutex::new(VecDeque::new()),
         }
     }

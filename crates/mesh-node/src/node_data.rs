@@ -10,9 +10,13 @@
 //! <data>/mailboxes.sqlite3        mailbox messages and their leases
 //! <data>/dashboard_setup_code     the dashboard's one-time setup code, until used
 //! <data>/dashboard_password.json  the hash of the dashboard's password
+//! <data>/offered_capacity.json    the space the operator offers
+//! <data>/onboarding.json          the newest speed test and whether the space was chosen
+//! <data>/operator_email           the email of the account earnings go to
+//! <data>/operator_account.key     that account's secret, readable by the node's user only
 //! ```
 //!
-//! The two dashboard files are written only by a node that serves a
+//! The dashboard's files are written only by a node that serves a
 //! dashboard, and are not opened with the rest.
 
 use std::path::Path;

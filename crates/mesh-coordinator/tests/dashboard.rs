@@ -23,8 +23,8 @@ use mesh_node::dashboard_api::{
     SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE, SettingsUpdate, SetupRequest, TokenEarnings,
 };
 use mesh_node::{
-    DashboardSettings, NodeData, NodeSettings, OfferedCapacity, Registration, register,
-    register_forever,
+    DashboardSettings, NodeData, NodeSettings, OfferedCapacity, OperatorEmail, Registration,
+    register, register_forever,
 };
 use reqwest::StatusCode;
 use tempfile::TempDir;
@@ -485,6 +485,7 @@ async fn a_change_of_the_offered_space_reaches_the_coordinator() {
         // An hour: only the change makes the node register again.
         Duration::from_secs(60 * 60),
         node.capacity.clone(),
+        Arc::new(OperatorEmail::in_memory(None)),
     ));
     wait_for_listed_capacity(&coordinator, node.node_id(), 1_000_000).await;
     // The coordinator takes a record only if it is signed in a later second

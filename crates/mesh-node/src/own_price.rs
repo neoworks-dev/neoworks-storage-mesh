@@ -69,6 +69,17 @@ impl OwnPrice {
         class_price
     }
 
+    /// The coordinator's price table as it is now, or `None` when the
+    /// coordinator can't be reached or has published none. Not kept: it is for
+    /// an operator's one look at what the node could earn, not for a page
+    /// that polls.
+    pub(crate) async fn price_table(&self) -> Option<PriceTable> {
+        let table: Signed<PriceTable> = self.fetch(PRICES_ROUTE).await?;
+        // As in `look_up`, the signature only makes sure the table is whole.
+        table.verify().ok()?;
+        Some(table.body)
+    }
+
     async fn look_up(&self) -> Option<ClassPrice> {
         let snapshot: Signed<NodeSnapshot> = self.fetch(NODE_LIST_ROUTE).await?;
         let table: Signed<PriceTable> = self.fetch(PRICES_ROUTE).await?;

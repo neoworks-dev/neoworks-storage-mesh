@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_core::protocol::{SPEED_TEST_BYTES, SPEED_TEST_ROUTE};
+use tokio::sync::Mutex;
 use tokio::time::timeout_at;
 
 use crate::clock::unix_now;
@@ -58,13 +59,22 @@ pub async fn measure(http: &reqwest::Client, url: &str) -> Option<u64> {
 }
 
 /// Times every registered node's speed test once and notes the results.
+///
+/// `lane` is held while each node is timed. A node that asked for a test of
+/// its own ([`crate::node_speed_test_routes`]) takes the same lane, so the
+/// two never share the coordinator's connection.
 pub async fn measure_all(
     http: &reqwest::Client,
     registry: &Registry,
     measurements: &Measurements,
+    lane: &Mutex<()>,
 ) -> rusqlite::Result<()> {
     for record in registry.records().await? {
-        let Some(bits_per_second) = measure(http, &record.body.url).await else {
+        let measured = {
+            let _lane = lane.lock().await;
+            measure(http, &record.body.url).await
+        };
+        let Some(bits_per_second) = measured else {
             continue;
         };
         measurements
@@ -79,6 +89,7 @@ pub async fn measure_all(
 pub async fn measure_forever(
     registry: Arc<Registry>,
     measurements: Arc<Measurements>,
+    lane: Arc<Mutex<()>>,
     settings: CoordinatorSettings,
 ) {
     // Without a timeout of its own: `measure` keeps the deadline, and the
@@ -87,7 +98,7 @@ pub async fn measure_forever(
     let mut timer = tokio::time::interval(settings.speed_test_interval);
     loop {
         timer.tick().await;
-        if let Err(error) = measure_all(&http, &registry, &measurements).await {
+        if let Err(error) = measure_all(&http, &registry, &measurements, &lane).await {
             eprintln!("speed test: {error}");
         }
         let window_start = unix_now().saturating_sub(settings.bandwidth_window.as_secs());

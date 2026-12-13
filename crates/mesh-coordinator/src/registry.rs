@@ -74,6 +74,25 @@ impl Registry {
         Ok(Registered::Stored)
     }
 
+    /// The record of the node `node_id`, or `None` when it is not registered.
+    pub async fn record_of(
+        &self,
+        node_id: &NodeId,
+    ) -> rusqlite::Result<Option<Signed<NodeRecord>>> {
+        let connection = self.connection.lock().await;
+        let json: Option<String> = connection
+            .query_row(
+                "SELECT record FROM node WHERE node_id = ?1",
+                params![node_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Only `register` writes this table, with records it serialized
+        // itself; a row that does not parse counts as no record, as in
+        // `records`.
+        Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
     /// Every node's record.
     pub async fn records(&self) -> rusqlite::Result<Vec<Signed<NodeRecord>>> {
         let connection = self.connection.lock().await;

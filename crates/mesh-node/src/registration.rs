@@ -18,6 +18,7 @@ use reqwest::StatusCode;
 
 use crate::clock::unix_now;
 use crate::offered_capacity::OfferedCapacity;
+use crate::operator_email::OperatorEmail;
 
 /// What a node tells its coordinator about itself.
 #[derive(Clone, Debug)]
@@ -64,12 +65,23 @@ pub async fn register(
     let Some(email) = &registration.operator_email else {
         return Ok(());
     };
+    claim_operator(http, key, &registration.coordinator, email).await
+}
+
+/// Tells `coordinator` that the node with `key` earns for the account of
+/// `email`, replacing the account it named before.
+pub(crate) async fn claim_operator(
+    http: &reqwest::Client,
+    key: &SigningKey,
+    coordinator: &str,
+    email: &str,
+) -> Result<(), RegistrationError> {
     let claim = OperatorClaim {
-        node_id,
-        email: email.clone(),
+        node_id: NodeId::of(&key.verifying_key().to_bytes()),
+        email: email.to_string(),
         signed_at: unix_now(),
     };
-    post_signed(http, key, &registration.coordinator, OPERATOR_ROUTE, claim).await
+    post_signed(http, key, coordinator, OPERATOR_ROUTE, claim).await
 }
 
 /// Posts `body` signed with `key` to `route` at `coordinator`.
@@ -104,12 +116,15 @@ async fn post_signed<T: SignedBody>(
 /// its registry or a node that moved is caught up within one interval. The
 /// node also registers as soon as `capacity` changes, and always with the
 /// space `capacity` holds rather than the one in `registration`, so the
-/// coordinator lists what the operator offers now.
+/// coordinator lists what the operator offers now. The account it names is
+/// the one in `operator_email` when the operator signed in on the dashboard,
+/// and the one in `registration` otherwise.
 pub async fn register_forever(
     key: SigningKey,
     registration: Registration,
     interval: Duration,
     capacity: Arc<OfferedCapacity>,
+    operator_email: Arc<OperatorEmail>,
 ) {
     let http = reqwest::Client::new();
     let mut timer = tokio::time::interval(interval);
@@ -124,6 +139,9 @@ pub async fn register_forever(
         let mut registration = registration.clone();
         if let Some(capacity_bytes) = capacity.bytes() {
             registration.capacity_bytes = capacity_bytes;
+        }
+        if let Some(email) = operator_email.get() {
+            registration.operator_email = Some(email);
         }
         match register(&http, &key, &registration).await {
             Ok(()) => println!("registered with {}", registration.coordinator),

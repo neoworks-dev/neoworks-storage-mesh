@@ -244,6 +244,19 @@ which the coordinator keeps and tells the node when the node asks with its
 key, and what the space offered would earn at the node's price. Those
 returns are estimates, and the dashboard says so.
 
+A new node is set up from the dashboard in steps, and a restart resumes where
+you left off. First the node measures its speed against its coordinator, which
+times how fast the node uploads. Below 25 Mbit/s of upload the setup stops: a
+piece of up to 9 MiB would take too long to send, the node would land in no
+price class, and it would slow down everyone reading from it. Above it, the
+dashboard shows the price class the node would likely reach and what its space
+would earn there, assuming the node stays up and passes audits as the class
+asks. Then you sign in with your NeoWorks email and password, which links the
+node to your account, so what the node earns goes there. The node keeps the
+account's key in `operator_account.key` in its data directory, readable only by
+the node's user, so treat that directory like the account itself. Last you
+choose the space to offer.
+
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE). Node locations come from IP

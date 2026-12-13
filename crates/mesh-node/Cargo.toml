@@ -18,6 +18,9 @@ getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 md-5.workspace = true
+# The operator signs in to their account from the dashboard, the way a
+# device does.
+mesh-client.workspace = true
 mesh-core.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

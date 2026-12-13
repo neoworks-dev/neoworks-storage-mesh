@@ -40,7 +40,7 @@ use anyhow::Context;
 use clap::{Args, Parser};
 use mesh_node::{
     Bucket, BucketSettings, DashboardSettings, NodeData, NodeSettings, OfferedCapacity,
-    Registration,
+    OperatorEmail, Registration,
 };
 use tokio::net::TcpListener;
 
@@ -213,6 +213,18 @@ async fn main() -> anyhow::Result<()> {
         None => OfferedCapacity::in_memory(flag_capacity_bytes),
     };
     let capacity = Arc::new(capacity);
+    // The same for the account the earnings go to: signing in on the
+    // dashboard changes it, and the registration names the one signed in.
+    let flag_operator_email = arguments.registration.operator_email.clone();
+    let operator_email = match arguments.dashboard_listen {
+        Some(_) => {
+            OperatorEmail::open(&arguments.data, flag_operator_email).with_context(|| {
+                format!("opening the operator email in {}", arguments.data.display())
+            })?
+        }
+        None => OperatorEmail::in_memory(flag_operator_email),
+    };
+    let operator_email = Arc::new(operator_email);
     let dashboard = match arguments.dashboard_listen {
         Some(address) => {
             let listener = TcpListener::bind(address)
@@ -225,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
                 capacity.clone(),
             );
             dashboard_settings.coordinator = arguments.registration.coordinator.clone();
+            dashboard_settings.operator_email = Some(operator_email.clone());
             dashboard_settings.allowed_hosts = arguments.dashboard_allow_host;
             Some((listener, dashboard_settings))
         }
@@ -251,7 +264,13 @@ async fn main() -> anyhow::Result<()> {
     // reaches it even if it comes before the server starts accepting.
     tokio::select! {
         result = server => result?,
-        () = mesh_node::register_forever(key, registration, REGISTRATION_INTERVAL, capacity) => {}
+        () = mesh_node::register_forever(
+            key,
+            registration,
+            REGISTRATION_INTERVAL,
+            capacity,
+            operator_email,
+        ) => {}
     }
     Ok(())
 }

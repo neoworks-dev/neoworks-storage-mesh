@@ -27,6 +27,38 @@
 //! - `GET /api/returns` returns the [`EstimatedReturns`]: the node's price
 //!   class and what the space it offers would earn at that price.
 //!
+//! Setting a node up goes in steps, which a page can drive one after the
+//! other. Every one of these answers an [`OnboardingStatus`] unless it says
+//! otherwise, and the status says which step comes next, so a page that
+//! reloads, or a node that restarts, resumes where it left off. All of them
+//! answer `409 Conflict` when the node has no coordinator.
+//!
+//! - `GET /api/onboarding` returns the [`OnboardingStatus`].
+//! - `POST /api/onboarding/speed-test` measures the node's upload and
+//!   download speed against its coordinator, which takes up to a minute or
+//!   two, and returns the status with the new [`OnboardingSpeedTest`]. A
+//!   connection below [`MINIMUM_UPLOAD_BITS_PER_SECOND`] is not an error:
+//!   the test says `passed: false` and why in words, and the later steps
+//!   refuse with `409 Conflict` until a test passes. Answers `409 Conflict`
+//!   too when the node is not registered with the coordinator yet, `429 Too
+//!   Many Requests` with a `Retry-After` header when it asked a moment ago,
+//!   and `502 Bad Gateway` when the coordinator cannot be reached or refuses.
+//! - `GET /api/onboarding/estimate` returns an [`OnboardingEstimate`]: the
+//!   price class the node would likely reach at the measured speed and what
+//!   the space offered would earn. The optional query `capacity_bytes` asks
+//!   about another amount of space than the node offers now. `409 Conflict`
+//!   until a speed test passed.
+//! - `POST /api/onboarding/account` takes an [`AccountSignIn`], opens the
+//!   operator's NeoWorks account with it, links the node to the account and
+//!   keeps the account's key in the node's data directory. `401
+//!   Unauthorized` for a wrong email or password, with nothing kept, `409
+//!   Conflict` until a speed test passed, and `502 Bad Gateway` when the
+//!   mesh or the coordinator cannot be reached. The password and the key
+//!   are never returned or logged.
+//! - `PUT /api/onboarding/space` takes a [`SettingsUpdate`], like `PUT
+//!   /api/settings`, and marks the step done. The same `409 Conflict` as
+//!   there when pieces take more space, and until a speed test passed.
+//!
 //! Everything but `/api/session`, `/api/setup` and `/api/login` needs a
 //! session. Setup and login answer `429 Too Many Requests` with a
 //! `Retry-After` header in seconds after too many failed attempts in a row.
@@ -59,6 +91,21 @@ pub const SETTINGS_ROUTE: &str = "/api/settings";
 pub const EARNINGS_ROUTE: &str = "/api/earnings";
 /// The route with what the node would earn.
 pub const RETURNS_ROUTE: &str = "/api/returns";
+/// The route with which onboarding steps are done.
+pub const ONBOARDING_ROUTE: &str = "/api/onboarding";
+/// The route that measures the node's speed.
+pub const ONBOARDING_SPEED_TEST_ROUTE: &str = "/api/onboarding/speed-test";
+/// The route with the estimated class and earnings of a node that passed.
+pub const ONBOARDING_ESTIMATE_ROUTE: &str = "/api/onboarding/estimate";
+/// The route that links the node to the operator's account.
+pub const ONBOARDING_ACCOUNT_ROUTE: &str = "/api/onboarding/account";
+/// The route that sets the space the node offers as a step.
+pub const ONBOARDING_SPACE_ROUTE: &str = "/api/onboarding/space";
+
+/// The least upload speed a node needs to go on, in bits per second: 25
+/// Mbit/s. A 9 MiB piece then takes a few seconds to send. A slower node
+/// would land in no price class and slow down everyone reading from it.
+pub const MINIMUM_UPLOAD_BITS_PER_SECOND: u64 = 25_000_000;
 
 /// The name of the session cookie.
 pub const SESSION_COOKIE: &str = "mesh_session";
@@ -187,6 +234,95 @@ pub const ESTIMATE_NOTE: &str = "Estimates, not promises. They multiply today's 
      offered, or by the space in use now. Prices move once a day with how full the class is, \
      the node earns only while it stays up and passes audits, and users pay for storage \
      over the month, so what arrives in a month differs.";
+
+/// A step of setting the node up. The estimate between the speed test and
+/// the account is read only, so it has no step of its own: a page shows it
+/// once the speed test passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingStep {
+    /// Measure the node's speed against its coordinator.
+    SpeedTest,
+    /// Sign in with the NeoWorks account the node's earnings go to.
+    Account,
+    /// Choose how much space to offer.
+    Space,
+}
+
+/// What the newest speed test found, and whether it is enough.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingSpeedTest {
+    /// How fast the coordinator timed the node's upload, in bits per second,
+    /// or `None` when it could not time one.
+    pub upload_bits_per_second: Option<u64>,
+    /// How fast the node took the coordinator's speed test, in bits per
+    /// second, or `None` when that could not be timed. It does not decide
+    /// anything.
+    pub download_bits_per_second: Option<u64>,
+    /// Whether the upload reaches [`MINIMUM_UPLOAD_BITS_PER_SECOND`]. Only a
+    /// node that passed goes on.
+    pub passed: bool,
+    /// What the result means, in words for the person at the dashboard. When
+    /// the node did not pass, this is why onboarding stops.
+    pub message: String,
+    /// When the test ran, in Unix seconds.
+    pub measured_at: u64,
+}
+
+/// Which setup steps are done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingStatus {
+    /// The step to show next, or `None` when all are done.
+    pub next_step: Option<OnboardingStep>,
+    /// The least upload speed a node needs to go on, in bits per second.
+    pub minimum_upload_bits_per_second: u64,
+    /// The newest speed test, if the node had one.
+    pub speed_test: Option<OnboardingSpeedTest>,
+    /// The email of the account the node is linked to, once the operator
+    /// signed in. The account's key is on the node but never in an answer.
+    pub account_email: Option<String>,
+    /// Whether the operator chose the space to offer.
+    pub space_chosen: bool,
+    /// The bytes the operator offers to store, when the node was told.
+    pub offered_bytes: Option<u64>,
+}
+
+/// The price class a node that passed would likely reach, and what its space
+/// would earn there. A class depends on how long the node stays up and on the
+/// audits it passes, which a new node has no record of yet, so the class is
+/// the one its speed allows if both hold; `assumptions` says so in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingEstimate {
+    /// The upload speed the estimate is for, in bits per second.
+    pub upload_bits_per_second: u64,
+    /// The best class the upload speed allows, or `None` when the
+    /// coordinator's table has none for it.
+    pub class: Option<NodeClass>,
+    /// The least uptime the class asks of a node, in thousandths.
+    pub required_uptime_permille: Option<u16>,
+    /// What storing in the class costs users now, in whole tokens per TB of
+    /// pieces and month.
+    pub tokens_per_tb_month: Option<u64>,
+    /// The bytes the estimate is for: the `capacity_bytes` of the request, or
+    /// the space the node offers now.
+    pub offered_bytes: Option<u64>,
+    /// An estimate of a month's earnings if users filled all of that space at
+    /// today's price, in millionths of a token. `None` without a class or
+    /// space.
+    pub estimated_microtokens_per_month_if_full: Option<u64>,
+    /// What the class is assuming, in words.
+    pub assumptions: String,
+    /// What the estimate leaves out, in words ([`ESTIMATE_NOTE`]).
+    pub note: String,
+}
+
+/// The operator's NeoWorks email and password. Not `Debug`, so a password
+/// can't end up in a log by accident.
+#[derive(Serialize, Deserialize)]
+pub struct AccountSignIn {
+    pub email: String,
+    pub password: String,
+}
 
 /// Why a request failed, in words for the person at the dashboard.
 #[derive(Debug, Serialize, Deserialize)]

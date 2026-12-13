@@ -44,6 +44,7 @@ mod locate;
 mod mailbox_key_routes;
 mod mailbox_keys;
 mod measurements;
+mod node_speed_test_routes;
 mod price_book;
 mod probe;
 mod publish;
@@ -81,6 +82,7 @@ use crate::expiry_warnings::ExpiryWarnings;
 use crate::locate::Locator;
 use crate::mailbox_keys::MailboxKeys;
 use crate::measurements::Measurements;
+use crate::node_speed_test_routes::AskLimit;
 use crate::price_book::PriceBook;
 use crate::registry::Registry;
 use crate::repairs::Repairer;
@@ -228,6 +230,7 @@ pub async fn serve(
         coordinators: chunk_owners.clone(),
         unreachable_since: Mutex::new(HashMap::new()),
     };
+    let speed_test_lane = Arc::new(Mutex::new(()));
     let coordinator = Coordinator {
         registry: registry.clone(),
         earnings: earnings.clone(),
@@ -248,6 +251,10 @@ pub async fn serve(
         max_record_age_seconds: settings.max_record_age.as_secs(),
         monthly_allowance: settings.monthly_allowance,
         own_nodes: Arc::new(settings.own_nodes.clone()),
+        speed_test_lane: speed_test_lane.clone(),
+        speed_test_http: reqwest::Client::new(),
+        upload_test_asks: Arc::new(AskLimit::new(settings.node_speed_test_gap)),
+        download_test_asks: Arc::new(AskLimit::new(settings.node_speed_test_gap)),
     };
     // Sign-ins are limited per address, so handlers need to see it.
     let service = routes::router(coordinator).into_make_service_with_connect_info::<SocketAddr>();
@@ -256,7 +263,7 @@ pub async fn serve(
     tokio::select! {
         result = server => result,
         () = probe::probe_forever(http, locator, registry.clone(), measurements.clone(), settings.clone()) => Ok(()),
-        () = speed_test::measure_forever(registry.clone(), measurements.clone(), settings.clone()) => Ok(()),
+        () = speed_test::measure_forever(registry.clone(), measurements.clone(), speed_test_lane, settings.clone()) => Ok(()),
         () = repairs::repair_forever(repairer, settings.clone()) => Ok(()),
         () = audits::audit_forever(auditor, settings.clone()) => Ok(()),
         () = earnings::pay_out_forever(earnings, registry.clone(), audits.clone(), tokens.clone(), settings.clone()) => Ok(()),
