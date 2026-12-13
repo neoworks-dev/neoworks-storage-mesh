@@ -13,9 +13,9 @@
 //! what the other moved. The first keeper then repairs; the second only
 //! once the first has failed to answer for the repair delay, or says it
 //! doesn't keep the chunk, so a coordinator going offline leaves its chunks
-//! repaired by the other. An answer only counts when the other keeper signed
-//! it, recently, with its key on the coordinator list; anything else is no
-//! answer.
+//! repaired by the other. An answer, "not kept" included, only counts when
+//! the other keeper signed it, recently, with its key on the coordinator
+//! list; anything else is no answer.
 //!
 //! Repair works on sealed bytes only: it fetches as many pieces as the chunk
 //! has data pieces, rebuilds the sealed chunk, cuts it again, and stores each
@@ -39,7 +39,7 @@ use mesh_client::erasure::{cut, rebuild};
 use mesh_client::placement::{Spread, choose};
 use mesh_client::tabs::new_tab_name;
 use mesh_client::{NodeClient, NodeInfo, NodeList, NodeRequestError};
-use mesh_core::chunk_registry::{ChunkLocations, RegisteredPiece, chunk_keepers};
+use mesh_core::chunk_registry::{RegisteredPiece, chunk_keepers};
 use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
 use mesh_core::tabs::storage_cost;
 use mesh_core::tokens::{MICROTOKENS_PER_TOKEN, MONTH_SECONDS, month_of};
@@ -187,12 +187,13 @@ impl Repairer {
     /// are, takes in the pieces it moved off nodes this coordinator counts
     /// as lost, and notes whether it answered at `now`.
     ///
-    /// Only a location answer signed with `other`'s key on the coordinator
-    /// list, for this chunk and at most `max_age` old, counts as an answer.
-    /// The URL alone proves nothing, and without the check anyone answering
-    /// there would keep this coordinator from ever repairing, as would a
-    /// recorded answer of the real one played back after it went offline.
-    /// Whether the chunk is kept at all is a plain `404`, which nothing signs.
+    /// Only an answer signed with `other`'s key on the coordinator list, for
+    /// this chunk and at most `max_age` old, counts, whether it gives the
+    /// pieces or says the chunk is not kept. The URL alone proves nothing:
+    /// without the check anyone answering there could keep this coordinator
+    /// from ever repairing by giving pieces, or make it repair early by
+    /// saying "not kept", and a recorded answer of the real one played back
+    /// after it went offline would do either.
     async fn hear_from(
         &self,
         other: &ListedCoordinator,
@@ -204,16 +205,14 @@ impl Repairer {
         let Ok(answer) = locations_at(&self.client, other, &chunk.id).await else {
             return Ok(self.note_unreachable(other, now).await);
         };
-        if let Some(locations) = &answer {
-            if !is_recent(locations.signed_at, now, max_age) {
-                return Ok(self.note_unreachable(other, now).await);
-            }
+        if !is_recent(answer.signed_at, now, max_age) {
+            return Ok(self.note_unreachable(other, now).await);
         }
         self.unreachable_since.lock().await.remove(&other.key.0);
-        let Some(locations) = answer else {
+        let Some(pieces) = answer.pieces else {
             return Ok(Heard::NotKept);
         };
-        if self.take_moves(chunk, &locations, known).await? {
+        if self.take_moves(chunk, &pieces, known).await? {
             return Ok(Heard::Moved);
         }
         Ok(Heard::Answered)
@@ -228,16 +227,15 @@ impl Repairer {
     }
 
     /// Moves each piece of `chunk` that is on a lost node to where
-    /// `locations` has it, when that node is not lost, and whether any
-    /// moved.
+    /// `pieces` has it, when that node is not lost, and whether any moved.
     async fn take_moves(
         &self,
         chunk: &BookedChunk,
-        locations: &ChunkLocations,
+        pieces: &[RegisteredPiece],
         known: &HashSet<NodeId>,
     ) -> rusqlite::Result<bool> {
         let mut moved = false;
-        for (position, (ours, theirs)) in chunk.pieces.iter().zip(&locations.pieces).enumerate() {
+        for (position, (ours, theirs)) in chunk.pieces.iter().zip(pieces).enumerate() {
             if theirs.id != ours.id || theirs.node == ours.node {
                 continue;
             }

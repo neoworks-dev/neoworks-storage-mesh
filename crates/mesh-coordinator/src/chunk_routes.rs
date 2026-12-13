@@ -62,25 +62,26 @@ fn is_responsible(coordinator: &Coordinator, registration: &ChunkRegistration) -
         .any(|keeper| keeper.key.0 == own_key)
 }
 
-/// `GET /chunks/{id}`: where the chunk's pieces are now, signed.
+/// `GET /chunks/{id}`: where the chunk's pieces are now, or that this
+/// coordinator doesn't keep it, signed either way.
 async fn locations(State(coordinator): State<Coordinator>, Path(id): Path<String>) -> Response {
     let Some(chunk) = parse_chunk_id(&id) else {
         return not_a_chunk_id();
     };
     match coordinator.chunks.pieces(&chunk).await {
-        Ok(Some(pieces)) => Json(signed_locations(&coordinator, chunk, pieces)).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(pieces) => Json(signed_locations(&coordinator, chunk, pieces)).into_response(),
         Err(error) => internal_error(error),
     }
 }
 
-/// Where the pieces of `chunk` are, signed with the coordinator's key and
-/// dated now. The other keeper only takes the answer for the chunk it asked
-/// about, and only while it is recent.
+/// Where the pieces of `chunk` are, `None` when this coordinator doesn't
+/// keep it, signed with the coordinator's key and dated now. The other
+/// keeper only takes the answer for the chunk it asked about, and only while
+/// it is recent.
 fn signed_locations(
     coordinator: &Coordinator,
     chunk: [u8; 32],
-    pieces: Vec<RegisteredPiece>,
+    pieces: Option<Vec<RegisteredPiece>>,
 ) -> Signed<ChunkLocations> {
     let locations = ChunkLocations {
         chunk,
@@ -91,7 +92,7 @@ fn signed_locations(
 }
 
 /// `POST /chunk-locations`: where the pieces of each chunk asked are now,
-/// each signed, `null` for those this coordinator doesn't keep.
+/// each signed, including the answer that this coordinator doesn't keep it.
 async fn locations_of_many(
     State(coordinator): State<Coordinator>,
     Json(request): Json<LocateChunks>,
@@ -106,9 +107,7 @@ async fn locations_of_many(
             return not_a_chunk_id();
         };
         match coordinator.chunks.pieces(&chunk).await {
-            Ok(pieces) => {
-                locations.push(pieces.map(|pieces| signed_locations(&coordinator, chunk, pieces)));
-            }
+            Ok(pieces) => locations.push(signed_locations(&coordinator, chunk, pieces)),
             Err(error) => return internal_error(error),
         }
     }

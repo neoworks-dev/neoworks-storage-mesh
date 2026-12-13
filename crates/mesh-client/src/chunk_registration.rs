@@ -233,7 +233,7 @@ async fn ask_keepers(
     client: &NodeClient,
     coordinators: &CoordinatorList,
     chunk_ids: &[[u8; 32]],
-) -> Result<BTreeMap<[u8; 32], Vec<ChunkLocations>>, RegisterError> {
+) -> Result<BTreeMap<[u8; 32], Vec<Vec<RegisteredPiece>>>, RegisterError> {
     let distinct_ids: BTreeSet<[u8; 32]> = chunk_ids.iter().copied().collect();
     // The ids each coordinator is asked about, by its key: the key, not the
     // URL, is what its answers are checked against.
@@ -246,12 +246,13 @@ async fn ask_keepers(
             ids.push(*id);
         }
     }
-    let mut said: BTreeMap<([u8; 32], [u8; 32]), ChunkLocations> = BTreeMap::new();
+    let mut said: BTreeMap<([u8; 32], [u8; 32]), Vec<RegisteredPiece>> = BTreeMap::new();
     let mut answered: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut last_error = None;
     for (key, (keeper, ids)) in asked_at {
         // An answer that is not the keeper's counts as no answer, so
-        // whoever answers at a keeper's URL cannot move pieces.
+        // whoever answers at a keeper's URL cannot move pieces. A signed
+        // "not kept" is the keeper's answer, and moves none.
         match locations_of_many_at(client, keeper, &ids).await {
             Ok(locations) => {
                 answered.extend(&ids);
@@ -277,26 +278,27 @@ async fn ask_keepers(
 }
 
 /// The chunks among `ids` that the coordinator with the key `key` keeps,
-/// with where it says they are; `locations` has its answer for each of
-/// `ids`, in order.
+/// with where it says their pieces are; `locations` has its answer for each
+/// of `ids`, in order. A chunk it signed "not kept" for has no pieces to
+/// take, but still counts as answered by the caller.
 fn known_locations(
     key: [u8; 32],
     ids: &[[u8; 32]],
-    locations: Vec<Option<ChunkLocations>>,
-) -> impl Iterator<Item = (([u8; 32], [u8; 32]), ChunkLocations)> {
+    locations: Vec<ChunkLocations>,
+) -> impl Iterator<Item = (([u8; 32], [u8; 32]), Vec<RegisteredPiece>)> {
     ids.iter()
         .zip(locations)
-        .filter_map(move |(id, locations)| Some(((key, *id), locations?)))
+        .filter_map(move |(id, locations)| Some(((key, *id), locations.pieces?)))
 }
 
 /// Moves each piece of `chunk` to where the first of `reports` that moved
 /// it says, and returns how many moved.
-fn take_moves(chunk: &mut ChunkRecord, reports: &[ChunkLocations]) -> usize {
+fn take_moves(chunk: &mut ChunkRecord, reports: &[Vec<RegisteredPiece>]) -> usize {
     let mut moved = 0;
     for (position, piece) in chunk.pieces.iter_mut().enumerate() {
         let new_location = reports
             .iter()
-            .filter_map(|report| report.pieces.get(position))
+            .filter_map(|report| report.get(position))
             .find(|located| located.id == piece.id && located.node != piece.node);
         if let Some(located) = new_location {
             piece.node = located.node;
@@ -306,37 +308,35 @@ fn take_moves(chunk: &mut ChunkRecord, reports: &[ChunkLocations]) -> usize {
     moved
 }
 
-/// Where `keeper` says the pieces of the chunk `id` are, or `None` when it
-/// doesn't keep the chunk. An answer that is unsigned, or not signed by the
-/// key the list gives for `keeper`, is an error, as if it had not answered.
+/// What `keeper` says about the chunk `id`: where its pieces are, or
+/// `pieces: None` when it doesn't keep the chunk. Either is an answer only
+/// when signed with the key the list gives for `keeper`; anything else, a
+/// plain `404` included, is an error, as if it had not answered.
 pub async fn locations_at(
     client: &NodeClient,
     keeper: &ListedCoordinator,
     id: &[u8; 32],
-) -> Result<Option<ChunkLocations>, RegisterError> {
+) -> Result<ChunkLocations, RegisterError> {
     let url = format!("{}{}", keeper.url.trim_end_matches('/'), chunk_path(id));
     let response = client.http().get(url).send().await?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
     if !response.status().is_success() {
         return Err(RegisterError::Refused(response.status()));
     }
     let answer: Signed<ChunkLocations> = serde_json::from_slice(&response.bytes().await?)
         .map_err(|_| RegisterError::UnexpectedAnswer)?;
     check_locations(&answer, &keeper.key, id)?;
-    Ok(Some(answer.body))
+    Ok(answer.body)
 }
 
-/// Where `keeper` says the pieces of each of `ids` are, in order, `None` for
-/// those it doesn't keep. Asks in as many requests as the cap per request
-/// takes. As with [`locations_at`], one answer that is unsigned, or not
-/// signed by the key the list gives for `keeper`, is an error for them all.
+/// What `keeper` says about each of `ids`, in order, as [`locations_at`] does
+/// for one. Asks in as many requests as the cap per request takes. One answer
+/// that is unsigned, not signed by the key the list gives for `keeper`, or
+/// missing for a chunk asked, is an error for them all.
 pub async fn locations_of_many_at(
     client: &NodeClient,
     keeper: &ListedCoordinator,
     ids: &[[u8; 32]],
-) -> Result<Vec<Option<ChunkLocations>>, RegisterError> {
+) -> Result<Vec<ChunkLocations>, RegisterError> {
     let url = format!(
         "{}{CHUNK_LOCATIONS_ROUTE}",
         keeper.url.trim_end_matches('/')
@@ -360,17 +360,14 @@ pub async fn locations_of_many_at(
         }
         let answer: LocateChunksResponse = serde_json::from_slice(&response.bytes().await?)
             .map_err(|_| RegisterError::UnexpectedAnswer)?;
-        // A coordinator answering for fewer chunks than asked keeps none of
-        // the rest.
-        let mut answered = answer.locations;
-        answered.resize_with(batch.len(), || None);
-        for (id, location) in batch.iter().zip(answered) {
-            let Some(signed) = location else {
-                locations.push(None);
-                continue;
-            };
+        // Every chunk asked needs a signed answer of its own: one the
+        // coordinator left out is not one it signed "not kept" for.
+        if answer.locations.len() != batch.len() {
+            return Err(RegisterError::UnexpectedAnswer);
+        }
+        for (id, signed) in batch.iter().zip(answer.locations) {
             check_locations(&signed, &keeper.key, id)?;
-            locations.push(Some(signed.body));
+            locations.push(signed.body);
         }
     }
     Ok(locations)

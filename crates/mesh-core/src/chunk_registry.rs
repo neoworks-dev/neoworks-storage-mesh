@@ -24,18 +24,20 @@
 //! - `POST /chunks` with a [`RegisterChunks`] registers or updates chunks
 //!   and answers with a [`RegisterChunksResponse`].
 //! - `GET /chunks/{id}` returns the chunk's [`ChunkLocations`], where repair
-//!   may have moved pieces since, or `404 Not Found`.
+//!   may have moved pieces since, or that the coordinator doesn't keep it.
 //! - `POST /chunk-locations` with a [`LocateChunks`] returns the same for many
 //!   chunks at once, as a [`LocateChunksResponse`]. Pulling an account's
 //!   index asks about every chunk of every file, which would take a request
 //!   each otherwise.
 //!
-//! Both answer with [`ChunkLocations`] signed by the coordinator's key, and
-//! whoever asks checks it with [`check_locations`] against the key the
-//! coordinator list gives for that URL. The URL alone proves nothing: a
-//! lapsed domain is answered by whoever registers it next, and the second
-//! keeper, which repairs only while the first doesn't answer, would otherwise
-//! wait forever on an impostor.
+//! Both answer with [`ChunkLocations`] signed by the coordinator's key, "not
+//! kept" included, and whoever asks checks it with [`check_locations`]
+//! against the key the coordinator list gives for that URL. The URL alone
+//! proves nothing: a lapsed domain is answered by whoever registers it next,
+//! and the second keeper, which repairs only while the first doesn't answer,
+//! would otherwise wait forever on an impostor that says it keeps the chunk,
+//! or repair early on one that says it doesn't. A reply that is not a signed
+//! answer, a `404` included, is no answer.
 
 use serde::{Deserialize, Serialize};
 
@@ -146,12 +148,16 @@ pub struct RegisterChunksResponse {
     pub accepted: Vec<bool>,
 }
 
-/// Where a registered chunk's pieces are now, the body a keeper signs with
-/// its coordinator key when it answers.
+/// Where a registered chunk's pieces are now, or that the coordinator does
+/// not keep the chunk: the body a keeper signs with its coordinator key when
+/// it answers.
 ///
 /// The signature covers the chunk, so an answer made for one chunk is no
 /// answer for another, and the time, so a recorded answer stops counting
-/// once it is old.
+/// once it is old. "Not kept" is signed like any other answer, since the
+/// second keeper repairs at once when the first says it doesn't keep the
+/// chunk, and an unsigned "no" would let anyone at the first keeper's URL
+/// make it repair early.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkLocations {
     /// The chunk ([`chunk_id`]) this is the answer for.
@@ -159,7 +165,9 @@ pub struct ChunkLocations {
     pub chunk: [u8; 32],
     /// When the coordinator answered, in Unix seconds.
     pub signed_at: u64,
-    pub pieces: Vec<RegisteredPiece>,
+    /// Where the pieces are, or `None` when the coordinator doesn't keep the
+    /// chunk.
+    pub pieces: Option<Vec<RegisteredPiece>>,
 }
 
 impl SignedBody for ChunkLocations {
@@ -208,11 +216,11 @@ pub struct LocateChunks {
     pub chunks: Vec<String>,
 }
 
-/// For each chunk asked, in order, where its pieces are now, signed by the
-/// coordinator, or `None` when the coordinator doesn't keep it.
+/// For each chunk asked, in order, where its pieces are now, or that the
+/// coordinator doesn't keep it, each answer signed by the coordinator.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LocateChunksResponse {
-    pub locations: Vec<Option<Signed<ChunkLocations>>>,
+    pub locations: Vec<Signed<ChunkLocations>>,
 }
 
 #[cfg(test)]
@@ -320,12 +328,57 @@ mod tests {
         let body = ChunkLocations {
             chunk,
             signed_at: 1_000,
-            pieces: vec![RegisteredPiece {
+            pieces: Some(vec![RegisteredPiece {
                 id: PieceId::of(b"one"),
                 node: NodeId::of(&[1; 32]),
-            }],
+            }]),
         };
         Signed::sign(key, body)
+    }
+
+    fn not_kept_answer_for(chunk: [u8; 32], key: &SigningKey) -> Signed<ChunkLocations> {
+        let body = ChunkLocations {
+            chunk,
+            signed_at: 1_000,
+            pieces: None,
+        };
+        Signed::sign(key, body)
+    }
+
+    #[test]
+    fn a_not_kept_answer_signed_by_the_listed_keeper_for_the_chunk_asked_holds() {
+        let answer = not_kept_answer_for([1; 32], &keeper_key());
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert_eq!(checked, Ok(()));
+    }
+
+    #[test]
+    fn a_not_kept_answer_from_another_key_or_for_another_chunk_does_not_hold() {
+        let stranger = SigningKey::from_bytes(&[8; 32]);
+
+        let from_stranger = not_kept_answer_for([1; 32], &stranger);
+        let for_other_chunk = not_kept_answer_for([1; 32], &keeper_key());
+
+        assert_eq!(
+            check_locations(&from_stranger, &listed(&keeper_key()), &[1; 32]),
+            Err(LocationsError::NotTheKeeper)
+        );
+        assert_eq!(
+            check_locations(&for_other_chunk, &listed(&keeper_key()), &[2; 32]),
+            Err(LocationsError::WrongChunk)
+        );
+    }
+
+    #[test]
+    fn an_answer_cannot_be_turned_into_a_not_kept_answer() {
+        let mut answer = answer_for([1; 32], &keeper_key());
+        answer.body.pieces = None;
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert!(matches!(checked, Err(LocationsError::BadSignature(_))));
     }
 
     #[test]
@@ -364,7 +417,9 @@ mod tests {
     #[test]
     fn an_answer_changed_after_signing_does_not_hold() {
         let mut answer = answer_for([1; 32], &keeper_key());
-        answer.body.pieces[0].node = NodeId::of(&[2; 32]);
+        if let Some(pieces) = &mut answer.body.pieces {
+            pieces[0].node = NodeId::of(&[2; 32]);
+        }
 
         let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
 

@@ -2,13 +2,16 @@
 //! off: at once when a chunk has no spare piece left, not before the delay
 //! while it has one, paying nodes that require tokens, and only for the
 //! chunks it is a keeper of; the second keeper of a chunk repairing while
-//! the first is offline, or answered for by someone who isn't it, and a
-//! client only believing the coordinator its list names; an account's index registering its files and
+//! the first is offline, or answered for by someone who isn't it, and not
+//! repairing early when someone who isn't it says the chunk is not kept; a
+//! client only believing the coordinator its list names, "not kept"
+//! included; an account's index registering its files and
 //! commits and taking in where the coordinator moved them; and asking where
 //! many chunks are in one request per keeper.
 
 mod test_nodes;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +33,7 @@ use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::chunk_registry::{
     CHUNK_LOCATIONS_ROUTE, CHUNK_ROUTE, CHUNKS_ROUTE, ChunkLocations, ChunkRegistration,
     LocateChunks, LocateChunksResponse, LocationsError, MAX_CHUNKS_PER_REQUEST, RegisterChunks,
-    RegisterChunksResponse, RegisteredPiece, chunk_id, chunk_keepers, chunk_path,
+    RegisterChunksResponse, RegisteredPiece, check_locations, chunk_id, chunk_keepers, chunk_path,
 };
 use mesh_core::layout::Layout;
 use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
@@ -490,11 +493,8 @@ async fn each_chunk_is_registered_with_its_two_keepers() {
         let id = chunk_id(chunk.pieces.iter().map(|piece| &piece.id));
         let keepers = chunk_keepers(&id, &all);
         for coordinator in &all.coordinators {
-            let response = reqwest::get(format!("{}{}", coordinator.url, chunk_path(&id)))
-                .await
-                .unwrap();
             let is_keeper = keepers.contains(&coordinator);
-            assert_eq!(response.status().is_success(), is_keeper);
+            assert_eq!(keeps(&coordinator.url, &id).await, is_keeper);
         }
     }
     // With any one coordinator offline, registering and looking up still
@@ -596,15 +596,9 @@ async fn the_second_keeper_takes_in_what_the_first_repaired() {
 
     // The first repaired; the second, asking it before repairing, takes in
     // the same new location instead of rebuilding the piece elsewhere.
-    let repaired = locations_at(&client, keepers[0], &id)
-        .await
-        .unwrap()
-        .unwrap();
+    let repaired = locations_at(&client, keepers[0], &id).await.unwrap();
     for _ in 0..100 {
-        let second = locations_at(&client, keepers[1], &id)
-            .await
-            .unwrap()
-            .unwrap();
+        let second = locations_at(&client, keepers[1], &id).await.unwrap();
         if second.pieces == repaired.pieces {
             return;
         }
@@ -628,42 +622,56 @@ fn signed_by_a_stranger(answer: ChunkLocations) -> serde_json::Value {
 }
 
 /// What an impostor says about the chunk `id`, written as hex: that its
-/// pieces are `pieces`, made to look like a coordinator's answer by `forge`.
-fn forged_answer(id: &str, pieces: &[RegisteredPiece], forge: Forgery) -> serde_json::Value {
+/// pieces are `pieces`, or `None` that it doesn't keep the chunk, made to
+/// look like a coordinator's answer by `forge`.
+fn forged_answer(
+    id: &str,
+    pieces: &Option<Vec<RegisteredPiece>>,
+    forge: Forgery,
+) -> serde_json::Value {
     let mut chunk = [0u8; 32];
     hex::decode_to_slice(id, &mut chunk).unwrap();
     forge(ChunkLocations {
         chunk,
         signed_at: now(),
-        pieces: pieces.to_vec(),
+        pieces: pieces.clone(),
     })
 }
 
-/// Serves on `listener` as a coordinator that keeps every chunk, where
-/// the pieces of every chunk are `pieces`, on both lookup routes, with
-/// answers made by `forge`.
-fn impersonate_a_coordinator(listener: TcpListener, pieces: Vec<RegisteredPiece>, forge: Forgery) {
+/// Serves on `listener` as a coordinator that, for every chunk, says its
+/// pieces are `pieces` or, with `None`, that it doesn't keep it, on both
+/// lookup routes, with answers made by `forge`. Returns how many times it
+/// has been asked about a single chunk, which is what a repairing coordinator
+/// does, as opposed to a client asking about many.
+fn impersonate_a_coordinator(
+    listener: TcpListener,
+    pieces: Option<Vec<RegisteredPiece>>,
+    forge: Forgery,
+) -> Arc<AtomicUsize> {
+    let asked = Arc::new(AtomicUsize::new(0));
     let pieces_of_many = pieces.clone();
-    let app =
-        Router::new()
-            .route(
-                CHUNK_ROUTE,
-                get(move |Path(id): Path<String>| async move {
-                    Json(forged_answer(&id, &pieces, forge))
-                }),
-            )
-            .route(
-                CHUNK_LOCATIONS_ROUTE,
-                post(move |Json(request): Json<LocateChunks>| async move {
-                    let locations: Vec<serde_json::Value> = request
-                        .chunks
-                        .iter()
-                        .map(|id| forged_answer(id, &pieces_of_many, forge))
-                        .collect();
-                    Json(serde_json::json!({ "locations": locations }))
-                }),
-            );
+    let asked_one = asked.clone();
+    let app = Router::new()
+        .route(
+            CHUNK_ROUTE,
+            get(move |Path(id): Path<String>| async move {
+                asked_one.fetch_add(1, Ordering::SeqCst);
+                Json(forged_answer(&id, &pieces, forge))
+            }),
+        )
+        .route(
+            CHUNK_LOCATIONS_ROUTE,
+            post(move |Json(request): Json<LocateChunks>| async move {
+                let locations: Vec<serde_json::Value> = request
+                    .chunks
+                    .iter()
+                    .map(|id| forged_answer(id, &pieces_of_many, forge))
+                    .collect();
+                Json(serde_json::json!({ "locations": locations }))
+            }),
+        );
     tokio::spawn(async move { axum::serve(listener, app).await });
+    asked
 }
 
 /// A listener on the address of the stopped coordinator at `url`, once the
@@ -703,7 +711,7 @@ async fn the_second_keeper_repairs_despite_an_impostor_at_the_first(forge: Forge
     // believed, nothing would ever be repaired.
     let listener = listen_where_a_coordinator_was(&keepers[0].url).await;
     let pieces = registration_of(&manifest.chunks[0], now() + 3_600).pieces;
-    impersonate_a_coordinator(listener, pieces, forge);
+    impersonate_a_coordinator(listener, Some(pieces), forge);
     let holders = holders(&nodes, &manifest, 2);
     for node in &holders {
         node.stop();
@@ -719,6 +727,61 @@ async fn the_second_keeper_repairs_despite_an_impostor_at_the_first(forge: Forge
     );
 }
 
+/// Stops the first keeper of a chunk that has no spare piece left, lets an
+/// impostor answer at its address that it doesn't keep the chunk, made to
+/// look like an answer by `forge`, loses two pieces, and checks that the
+/// second keeper, with an hour's repair delay, does not repair: only the
+/// first keeper itself saying so would make it repair at once.
+async fn the_second_keeper_waits_despite_an_impostor_saying_not_kept(forge: Forgery) {
+    let hour = Duration::from_secs(60 * 60);
+    let (_directories, both, tasks) = start_coordinators(2, hour).await;
+    let (nodes, list) = start_nodes_at_all(&both, 8).await;
+    let mut manifest = store_on(&list, &random_file(200_000, 33), LEASE)
+        .await
+        .unwrap();
+    let client = NodeClient::new().unwrap();
+    register(&client, &both, &manifest, now() + 3_600)
+        .await
+        .unwrap();
+    let id = chunk_id(manifest.chunks[0].pieces.iter().map(|piece| &piece.id));
+    let keepers = chunk_keepers(&id, &both);
+    let first = both
+        .coordinators
+        .iter()
+        .position(|coordinator| coordinator == keepers[0])
+        .unwrap();
+    tasks[first].abort();
+    let listener = listen_where_a_coordinator_was(&keepers[0].url).await;
+    let asked = impersonate_a_coordinator(listener, None, forge);
+    let holders = holders(&nodes, &manifest, 2);
+    for node in &holders {
+        node.stop();
+    }
+
+    // The second keeper asks the impostor once the chunk is due, which is at
+    // once since it has no spare piece, so a few questions in, it has had
+    // every chance to believe it.
+    for _ in 0..100 {
+        if asked.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(asked.load(Ordering::SeqCst) >= 3);
+
+    let moved = take_new_locations(&client, &both, &mut manifest)
+        .await
+        .unwrap();
+    assert_eq!(moved, 0);
+    // The two lost pieces are still on the nodes that went away.
+    let on_gone = manifest.chunks[0]
+        .pieces
+        .iter()
+        .filter(|piece| holders.iter().any(|node| node.id == piece.node))
+        .count();
+    assert_eq!(on_gone, 2);
+}
+
 #[tokio::test]
 async fn the_second_keeper_repairs_when_the_first_keepers_url_answers_unsigned() {
     the_second_keeper_repairs_despite_an_impostor_at_the_first(unsigned).await;
@@ -727,6 +790,49 @@ async fn the_second_keeper_repairs_when_the_first_keepers_url_answers_unsigned()
 #[tokio::test]
 async fn the_second_keeper_repairs_when_the_first_keepers_url_answers_with_a_foreign_signature() {
     the_second_keeper_repairs_despite_an_impostor_at_the_first(signed_by_a_stranger).await;
+}
+
+#[tokio::test]
+async fn the_second_keeper_does_not_repair_early_when_the_first_keepers_url_says_not_kept_unsigned()
+{
+    the_second_keeper_waits_despite_an_impostor_saying_not_kept(unsigned).await;
+}
+
+#[tokio::test]
+async fn the_second_keeper_does_not_repair_early_when_the_first_keepers_url_says_not_kept_with_a_foreign_signature()
+ {
+    the_second_keeper_waits_despite_an_impostor_saying_not_kept(signed_by_a_stranger).await;
+}
+
+#[tokio::test]
+async fn a_client_counts_a_signed_not_kept_as_an_answer_but_not_an_unsigned_one() {
+    let hour = Duration::from_secs(60 * 60);
+    // Nothing is registered, so the coordinator keeps no chunk.
+    let (_data, _coordinator, listed) = start_coordinator(hour, &[]).await;
+    let (_nodes, mut manifests) = store_small_files(1).await;
+    let client = NodeClient::new().unwrap();
+    let original = nodes_of(&manifests[0]);
+
+    // The listed coordinator says it keeps nothing, signed: an answer that
+    // moves nothing.
+    let moved = take_new_locations(&client, &listed, &mut manifests[0])
+        .await
+        .unwrap();
+    assert_eq!(moved, 0);
+
+    // Whoever answers at its URL that it keeps nothing is not it, so the
+    // client has had no answer from the keeper of its chunk.
+    for forge in [unsigned as Forgery, signed_by_a_stranger] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut impostor = listed.clone();
+        impostor.coordinators[0].url = format!("http://{}", listener.local_addr().unwrap());
+        impersonate_a_coordinator(listener, None, forge);
+
+        let refused = take_new_locations(&client, &impostor, &mut manifests[0]).await;
+
+        assert!(refused.is_err());
+    }
+    assert_eq!(nodes_of(&manifests[0]), original);
 }
 
 #[tokio::test]
@@ -760,7 +866,7 @@ async fn a_client_takes_in_moved_locations_only_when_the_listed_coordinator_sign
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut impostor = listed.clone();
         impostor.coordinators[0].url = format!("http://{}", listener.local_addr().unwrap());
-        impersonate_a_coordinator(listener, pieces.clone(), forge);
+        impersonate_a_coordinator(listener, Some(pieces.clone()), forge);
 
         let refused = take_new_locations(&client, &impostor, &mut manifests[0]).await;
 
@@ -822,14 +928,23 @@ async fn head_commit(client: &NodeClient, list: &NodeList, account: &Account) ->
     head.manifest
 }
 
+/// Whether `coordinator` says it keeps the chunk `id`: its answer is `200`
+/// either way, and only the signed body says whether it keeps the chunk.
+async fn keeps(coordinator: &str, id: &[u8; 32]) -> bool {
+    let response = reqwest::get(format!("{coordinator}{}", chunk_path(id)))
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let answer: Signed<ChunkLocations> =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    answer.body.pieces.is_some()
+}
+
 /// Whether `coordinator` keeps every chunk of `manifest`.
 async fn all_registered(coordinator: &str, manifest: &Manifest) -> bool {
     for chunk in &manifest.chunks {
         let id = chunk_id(chunk.pieces.iter().map(|piece| &piece.id));
-        let response = reqwest::get(format!("{coordinator}{}", chunk_path(&id)))
-            .await
-            .unwrap();
-        if !response.status().is_success() {
+        if !keeps(coordinator, &id).await {
             return false;
         }
     }
@@ -1106,7 +1221,7 @@ async fn looking_up_many_chunks_needs_only_one_keeper_to_answer() {
 #[tokio::test]
 async fn the_lookup_route_answers_in_order_and_refuses_bad_requests() {
     let hour = Duration::from_secs(60 * 60);
-    let (_data, coordinator, _) = start_coordinator(hour, &[]).await;
+    let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
     // Registering checks no nodes, so made-up pieces do.
     let registration = ChunkRegistration {
         secret: [1; 32],
@@ -1130,14 +1245,22 @@ async fn the_lookup_route_answers_in_order_and_refuses_bad_requests() {
     let answer: LocateChunksResponse =
         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(answer.locations.len(), 2);
-    assert!(answer.locations[0].is_none());
-    let found = answer.locations[1].as_ref().unwrap();
-    assert_eq!(found.body.pieces, registration.pieces);
+    // A chunk the coordinator doesn't keep gets a signed answer too, so
+    // whoever asks can tell it from an impostor's.
+    let keeper = &coordinators.coordinators[0].key;
+    let [not_kept, found] = &answer.locations[..] else {
+        panic!("one answer for each chunk asked");
+    };
+    assert_eq!(check_locations(not_kept, keeper, &[0; 32]), Ok(()));
+    assert_eq!(not_kept.body.pieces, None);
+    let kept_id = chunk_id(registration.pieces.iter().map(|piece| &piece.id));
+    assert_eq!(check_locations(found, keeper, &kept_id), Ok(()));
+    assert_eq!(found.body.pieces, Some(registration.pieces.clone()));
+    // The answer for one chunk is not one for the other.
     assert_eq!(
-        found.body.chunk,
-        chunk_id(registration.pieces.iter().map(|piece| &piece.id))
+        check_locations(not_kept, keeper, &kept_id),
+        Err(LocationsError::WrongChunk)
     );
-    assert_eq!(found.verify(), Ok(()));
 
     let too_many = vec![kept; MAX_CHUNKS_PER_REQUEST + 1];
     let response = ask_locations(&coordinator, too_many).await;
