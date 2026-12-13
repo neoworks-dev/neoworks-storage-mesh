@@ -17,6 +17,12 @@ export default defineConfig({
 			})
 		})
 	],
+	resolve: {
+		// When `@neoworks-dev/ui` is linked from a checkout of the design
+		// system, its imports would otherwise resolve from that checkout, which
+		// can lack them or bring a second copy of Svelte.
+		dedupe: ['svelte', 'phosphor-svelte', 'chart.js']
+	},
 	server: {
 		// `npm run dev` serves the pages itself and sends API calls to a
 		// running node; start it with `--dashboard-listen 127.0.0.1:7101`.
