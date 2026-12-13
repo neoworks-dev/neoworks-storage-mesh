@@ -14,7 +14,7 @@
 	<h2 id="done-heading">Your node is set up</h2>
 	<p>It is offering space to the network, and what it earns goes to your NeoWorks account.</p>
 
-	<dl>
+	<dl class="facts">
 		<div>
 			<dt>Connection</dt>
 			<dd>
@@ -48,32 +48,6 @@
 </section>
 
 <style>
-	dl {
-		margin: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 0.5rem;
-	}
-
-	dl div {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: space-between;
-		gap: 0.25rem 1rem;
-		padding-bottom: 0.5rem;
-		border-bottom: 1px solid var(--border);
-	}
-
-	dt {
-		color: var(--muted);
-	}
-
-	dd {
-		margin: 0;
-		font-weight: 500;
-		overflow-wrap: anywhere;
-	}
-
 	.links {
 		display: flex;
 		flex-wrap: wrap;

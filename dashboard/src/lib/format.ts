@@ -115,9 +115,42 @@ export function formatPricePerTb(tokensPerTbMonth: number): string {
 	return `${formatEuros(tokensPerTbMonth * MICROTOKENS_PER_TOKEN)} per TB and month`;
 }
 
+/**
+ * An amount of microtokens as tokens: `1,250 tokens`, `12.5 tokens`, `1 token`.
+ * Small amounts get more decimals, so that a few microtokens do not show as zero.
+ */
+export function formatTokens(microtokens: number): string {
+	const tokens = microtokens / MICROTOKENS_PER_TOKEN;
+	let digits = 4;
+	if (tokens >= 1000) {
+		digits = 0;
+	} else if (tokens >= 1) {
+		digits = 2;
+	}
+	const text = formatNumber(tokens, digits);
+	if (text === '1') {
+		return '1 token';
+	}
+	return `${text} tokens`;
+}
+
 /** A count with thousands separators: `1,204`. */
 export function formatCount(count: number): string {
 	return formatNumber(count, 0);
+}
+
+/**
+ * The share of asked audits that were passed, such as `99.9%`, or `null`
+ * when none were asked. It rounds down, so that a single miss in thousands
+ * never shows as `100%`.
+ */
+export function formatPassRate(passed: number, asked: number): string | null {
+	if (asked <= 0) {
+		return null;
+	}
+	// Integer arithmetic until the final division, so that 58% is not 57.9%.
+	const tenthsOfPercent = Math.floor((Math.min(passed, asked) * 1000) / asked);
+	return `${formatNumber(tenthsOfPercent / 10, 1)}%`;
 }
 
 /** A moment from Unix seconds, in the browser's time zone: `13 Dec 2026, 18:28`. */
@@ -128,8 +161,51 @@ export function formatDateTime(unixSeconds: number): string {
 		year: 'numeric',
 		hour: '2-digit',
 		minute: '2-digit',
-		hour12: false
+		// `hour12: false` makes some browsers write midnight as 24:00.
+		hourCycle: 'h23'
 	});
+}
+
+/** The clock time of a moment from Unix seconds, in the browser's time zone: `18:00`. */
+export function formatClockTime(unixSeconds: number): string {
+	return new Date(unixSeconds * 1000).toLocaleTimeString(LOCALE, {
+		hour: '2-digit',
+		minute: '2-digit',
+		hourCycle: 'h23'
+	});
+}
+
+/** The units of `formatRelative`, the largest first, with their length in seconds. */
+const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+	['day', 86_400],
+	['hour', 3_600],
+	['minute', 60]
+];
+
+/**
+ * How far a moment is from `nowSeconds`, in words: `in 3 days`, `2 hours ago`,
+ * `now`. Both are Unix seconds. It names one unit and cuts off the rest.
+ */
+export function formatRelative(unixSeconds: number, nowSeconds: number): string {
+	const formatter = new Intl.RelativeTimeFormat(LOCALE, { numeric: 'auto' });
+	const difference = unixSeconds - nowSeconds;
+	for (const [unit, unitSeconds] of RELATIVE_UNITS) {
+		if (Math.abs(difference) >= unitSeconds) {
+			return formatter.format(Math.trunc(difference / unitSeconds), unit);
+		}
+	}
+	return formatter.format(0, 'second');
+}
+
+/** A length of time in the largest whole unit that fits it exactly: `7 days`, `36 hours`, `90 seconds`. */
+export function formatSpan(seconds: number): string {
+	if (seconds % 86_400 === 0) {
+		return plural(seconds / 86_400, 'day');
+	}
+	if (seconds % 3_600 === 0) {
+		return plural(seconds / 3_600, 'hour');
+	}
+	return formatWait(seconds);
 }
 
 /** The share of `part` in `whole`, from 0 to 100, for a bar. Zero when there is no whole. */

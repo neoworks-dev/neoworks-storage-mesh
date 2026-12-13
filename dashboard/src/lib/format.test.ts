@@ -6,8 +6,13 @@ import {
 	formatBitsPerSecond,
 	formatBytes,
 	formatClass,
+	formatClockTime,
 	formatEuros,
+	formatPassRate,
 	formatPricePerTb,
+	formatRelative,
+	formatSpan,
+	formatTokens,
 	formatUptime,
 	formatWait,
 	percentOf,
@@ -76,4 +81,47 @@ test('space typed in GB or TB becomes whole bytes', () => {
 	assert.equal(bytesFromUnit(500, 'GB'), 500_000_000_000);
 	assert.equal(bytesFromUnit(1.5, 'TB'), 1_500_000_000_000);
 	assert.equal(bytesFromUnit(0.1, 'GB'), 100_000_000);
+});
+
+test('tokens show more decimals the fewer there are', () => {
+	assert.equal(formatTokens(1_250_000_000), '1,250 tokens');
+	assert.equal(formatTokens(12_500_000), '12.5 tokens');
+	assert.equal(formatTokens(1_000_000), '1 token');
+	assert.equal(formatTokens(2_500), '0.0025 tokens');
+	assert.equal(formatTokens(0), '0 tokens');
+});
+
+test('a pass rate rounds down, so one miss never reads as 100%', () => {
+	assert.equal(formatPassRate(1_000, 1_000), '100%');
+	assert.equal(formatPassRate(9_999, 10_000), '99.9%');
+	assert.equal(formatPassRate(99_999, 100_000), '99.9%');
+	assert.equal(formatPassRate(58, 100), '58%');
+	assert.equal(formatPassRate(0, 4), '0%');
+	assert.equal(formatPassRate(0, 0), null);
+	// Passing more than asked cannot happen, but must not read above 100%.
+	assert.equal(formatPassRate(5, 4), '100%');
+});
+
+test('a moment is named by its distance from now, in one unit', () => {
+	const now = 1_800_000_000;
+	assert.equal(formatRelative(now + 3 * 86_400 + 600, now), 'in 3 days');
+	assert.equal(formatRelative(now - 2 * 86_400, now), '2 days ago');
+	assert.equal(formatRelative(now - 3 * 3_600 - 59, now), '3 hours ago');
+	assert.equal(formatRelative(now + 5 * 60, now), 'in 5 minutes');
+	assert.equal(formatRelative(now + 20, now), 'now');
+	assert.equal(formatRelative(now - 20, now), 'now');
+});
+
+test('a span names its largest exact unit', () => {
+	assert.equal(formatSpan(7 * 86_400), '7 days');
+	assert.equal(formatSpan(86_400), '1 day');
+	assert.equal(formatSpan(36 * 3_600), '36 hours');
+	assert.equal(formatSpan(90), '1 minute 30 seconds');
+});
+
+test('a clock time has two-digit hours and minutes, and no 24:00', () => {
+	for (let hour = 0; hour < 24; hour += 1) {
+		const text = formatClockTime(1_800_000_000 + hour * 3_600);
+		assert.match(text, /^([01]\d|2[0-3]):[0-5]\d$/);
+	}
 });

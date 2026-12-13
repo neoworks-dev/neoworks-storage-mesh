@@ -306,6 +306,33 @@ button.secondary {
 	color: var(--success);
 }
 
+/* A list of facts, each a name on the left and its value on the right. */
+dl.facts {
+	margin: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+}
+
+dl.facts > div {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 0.25rem 1rem;
+	padding-bottom: 0.5rem;
+	border-bottom: 1px solid var(--border);
+}
+
+dl.facts dt {
+	color: var(--muted);
+}
+
+dl.facts dd {
+	margin: 0;
+	font-weight: 500;
+	overflow-wrap: anywhere;
+}
+
 /* Small screens: tighter cards. */
 @media (max-width: 30rem) {
 	.card {
