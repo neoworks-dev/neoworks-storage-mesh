@@ -17,7 +17,7 @@ use mesh_core::tokens::{
     ISSUE_ROUTE, IssueRequest, IssueResponse, MAX_ISSUE_PER_REQUEST, MAX_RECORDED_SPENDS_PER_PAGE,
     MICROTOKENS_PER_TOKEN, MONTH_SECONDS, MONTH_TOKEN_KEY_ROUTE, RECORD_ROUTE,
     RECORDED_SPENDS_ROUTE, RecordedSpendsQuery, SPEND_ROUTE, SpendRequest, SpendResponse,
-    TOKEN_KEY_ROUTE, Token, TokenKey, TokenKind, is_signed_by_named_node, month_of,
+    TOKEN_KEY_ROUTE, Token, TokenKey, TokenKind, is_signed_by_named_node, majority_of, month_of,
     spend_recorders,
 };
 
@@ -151,11 +151,15 @@ async fn spend(
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let now = unix_now();
+    let credit_at_once = !needs_a_recorder_to_confirm(&coordinator, token);
     match coordinator
         .tokens
-        .spend(token, node_id, month_of(now))
+        .spend(token, node_id, month_of(now), credit_at_once)
         .await
     {
+        // The operator is credited once a recorder shows the node got its
+        // majority, which the catch-up passes look for.
+        Ok(Spent::NowAwaitingRecorder) => Json(SpendResponse { spent_now: true }).into_response(),
         Ok(Spent::Now) => {
             // A paid token's value goes to the node's operator over the month
             // the tab lasts; allowance tokens are taken only by the
@@ -179,6 +183,24 @@ async fn spend(
         Ok(Spent::Invalid) => (StatusCode::BAD_REQUEST, "not a valid token").into_response(),
         Err(error) => internal_error(error),
     }
+}
+
+/// Whether the earnings of a spend of `token` here wait until another
+/// recorder holds the spend too.
+///
+/// A node takes a token once a majority of its recorders say "spent now", and
+/// this coordinator saying so is one of them. When the majority is more than
+/// that, the node may not have got the rest, and has then not accepted the
+/// token: its operator is owed nothing for it. Allowance tokens earn nothing,
+/// and a token with no other recorder needs no confirmation.
+fn needs_a_recorder_to_confirm(coordinator: &Coordinator, token: &Token) -> bool {
+    if token.kind != TokenKind::Paid {
+        return false;
+    }
+    let Some(coordinators) = &coordinator.coordinators else {
+        return false;
+    };
+    majority_of(spend_recorders(token, coordinators).len()) > 1
 }
 
 /// `POST /tokens/record`: records a spend of a token that another

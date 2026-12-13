@@ -1,5 +1,6 @@
-//! A coordinator that was offline taking in the spends other coordinators
-//! recorded of its tokens meanwhile.
+//! A coordinator taking in the spends other coordinators recorded of its
+//! tokens that it missed: those of the time it was offline first, then, while
+//! it runs, any its own request failed to get.
 //!
 //! A paid token's spend is recorded at its issuer and at two other
 //! coordinators ([`mesh_core::tokens::spend_recorders`]), and a node takes the
@@ -30,19 +31,45 @@
 //! coordinator down stops that issuer's tokens", not a new one. Allowance
 //! tokens are recorded nowhere else, so their spends are never held up.
 //!
+//! # Reading again while running
+//!
+//! Once the gate is open the coordinator goes on reading the others every
+//! `publish_interval`, without the gate: it already answers, and the read only
+//! brings in spends it missed and confirms earnings. A node's request can fail
+//! to reach the issuer while the two other recorders take it, and without this
+//! that node's operator would never be credited for a token the node accepted.
+//! Each pass reads a recorder from the start of the last pass that read it
+//! completely, less the allowed clock difference between coordinators, so a
+//! recorder that was down is read from where it was last read. A pass reads at
+//! most `catch_up_max_pages` pages from a recorder; a recorder that answers
+//! with more, such as one repeating valid spends, counts as not having
+//! answered, so it cannot keep this coordinator reading for ever.
+//!
 //! # Earnings
 //!
 //! A node's operator earns a token's value once it is spent at the node
-//! ([`crate::earnings`]). Spends taken in are credited when the recorders
-//! confirm that the node accepted the token: when those that hold the spend,
-//! together with those that could not be asked, make a majority of the
-//! token's recorders. This is the node's own rule, and as the issuer was away
-//! the others must all hold it. A spend held by one recorder while another
-//! that was asked lacks it was not accepted: the node did not get its
-//! majority, so no one is credited for it yet. If that node asks this
-//! coordinator itself later, the request credits it then
-//! ([`crate::token_issuer::Spent::Now`]), which is what the live path does too.
-//! Each spend is credited once, whichever of the two gets there first.
+//! ([`crate::earnings`]), and only if the node accepted it: when a majority of
+//! the token's recorders said "spent now" to the node. A recorder showing it
+//! holds the node's request is how this coordinator learns the node got that
+//! far, so earnings wait for it, in two cases.
+//!
+//! - A spend the node made here, which says "spent now" itself and so needs
+//!   just one other recorder to hold it. A recorder that could not be asked
+//!   proves nothing and is read again in a later pass. A spend nobody else
+//!   holds is not credited: the node has not accepted the token. If the node
+//!   later gets its majority, the recorder's record is what credits it, and
+//!   the delay is at most one pass.
+//! - A spend taken in, which this coordinator never answered, needs the node's
+//!   whole majority among the recorders: those that hold the spend, together
+//!   with those that could not be asked, must be a majority of the token's
+//!   recorders. Recorders that could not be asked count as holding it because
+//!   a later pass would find only the recorders it reads then, never all of
+//!   them together, so waiting could not settle it. A spend held by one
+//!   recorder while another that was asked lacks it was not accepted. If that
+//!   node asks this coordinator itself later, with the recorder behind it,
+//!   that request credits it ([`crate::token_issuer::Spent::Now`]).
+//!
+//! Each spend is credited once, whichever of these gets there first.
 //!
 //! The coordinator notes that it is running once a minute, and the next
 //! start asks for spends since the last note, minus the allowed clock
@@ -107,8 +134,20 @@ enum CatchUpError {
     Unreadable(#[from] serde_json::Error),
     #[error("a page that does not continue where the last ended")]
     NoProgress,
+    #[error("more pages than one pass reads")]
+    TooManyPages,
     #[error("checking a spend: {0}")]
     Local(#[from] IssueError),
+}
+
+/// The time to ask a recorder for spends from, when everything before `time`
+/// was read: `time` less `clock_difference`, since recorders date spends by
+/// their own clocks. Never before the oldest month whose tokens can still be
+/// spent at `now`, which is as far back as any recorder keeps spends.
+fn not_before(time: u64, clock_difference: Duration, now: u64) -> u64 {
+    let oldest_valid = month_of(now).saturating_sub(1) * MONTH_SECONDS;
+    time.saturating_sub(clock_difference.as_secs())
+        .max(oldest_valid)
 }
 
 /// What a coordinator needs to catch up.
@@ -140,6 +179,8 @@ struct Gathered {
 /// A spend in the spent list without credit, and the recorders that hold it.
 struct Held {
     node_id: NodeId,
+    /// Whether the node asked this coordinator itself, which said "spent now".
+    recorded_here: bool,
     /// How many coordinators record the token, this one included.
     recorder_count: usize,
     /// The recorders of the token other than this coordinator.
@@ -149,16 +190,26 @@ struct Held {
 }
 
 impl Gathered {
-    /// Whether the recorders that hold `held`, with those that could not be
-    /// asked, are a majority of its recorders: the node may have got its
-    /// majority. This coordinator itself did not record the spend.
+    /// Whether the node may be taken to have got its majority of `held`'s
+    /// recorders, so that its operator is credited.
     fn is_confirmed(&self, held: &Held) -> bool {
+        let majority = majority_of(held.recorder_count);
+        // This coordinator's own "spent now" is one of the majority, and the
+        // recorders that hold the spend are the rest. A recorder that was not
+        // asked is not counted: it will be read again, and one holder is all
+        // that is needed.
+        if held.recorded_here {
+            return held.holders.len() + 1 >= majority;
+        }
+        // This coordinator did not answer the node, so the whole majority
+        // must be among the others. Those that could not be asked count, since
+        // no later pass reads all of them together to settle it.
         let not_asked = held
             .other_recorders
             .iter()
             .filter(|recorder| !self.answered.contains(recorder))
             .count();
-        held.holders.len() + not_asked >= majority_of(held.recorder_count)
+        held.holders.len() + not_asked >= majority
     }
 }
 
@@ -202,13 +253,35 @@ impl CatchUp {
     }
 
     /// Takes in what the other coordinators recorded, opens the gate, and
-    /// then notes that this coordinator is running, forever.
+    /// then reads them again every `publish_interval` while noting that this
+    /// coordinator is running, forever.
     pub async fn run_forever(self, settings: CoordinatorSettings) {
-        let now = unix_now();
-        let since = self.start_of_gap(settings.max_record_age, now).await;
+        let started = unix_now();
+        let since = self.start_of_gap(settings.max_record_age, started).await;
         let gathered = self.gather(since, &settings).await;
-        self.credit_confirmed(&gathered, now).await;
+        self.credit_confirmed(&gathered, started).await;
         self.gate.open();
+        // A recorder that answered was read from `since` on, after `started`,
+        // so the next read of it starts from there. One that did not is read
+        // from `since` again.
+        let mut next_since = HashMap::new();
+        for recorder in &self.others {
+            let read_up_to = if gathered.answered.contains(&recorder.key) {
+                not_before(started, settings.max_record_age, started)
+            } else {
+                since
+            };
+            next_since.insert(recorder.key, read_up_to);
+        }
+        tokio::join!(
+            self.note_running_forever(),
+            self.read_again_forever(next_since, &settings)
+        );
+    }
+
+    /// Notes that this coordinator is running, once every
+    /// [`RUNNING_NOTE_INTERVAL`].
+    async fn note_running_forever(&self) {
         loop {
             if let Err(error) = self.tokens.note_running(unix_now()).await {
                 eprintln!("catching up: noting the time: {error}");
@@ -217,13 +290,56 @@ impl CatchUp {
         }
     }
 
-    /// The time from which recorders are asked for spends: when this
+    /// Reads the other coordinators again every `publish_interval`, each from
+    /// the time in `next_since`.
+    async fn read_again_forever(
+        &self,
+        mut next_since: HashMap<CoordinatorKey, u64>,
+        settings: &CoordinatorSettings,
+    ) {
+        loop {
+            tokio::time::sleep(settings.publish_interval).await;
+            let started = unix_now();
+            let gathered = self.read_once(&mut next_since, started, settings).await;
+            self.credit_confirmed(&gathered, started).await;
+        }
+    }
+
+    /// One pass: reads every other coordinator once, each from its time in
+    /// `next_since`, and moves the time of every one that was read completely
+    /// up to `started`, less the clock difference. One that could not be read
+    /// keeps its time, so the next pass reads what it missed.
+    async fn read_once(
+        &self,
+        next_since: &mut HashMap<CoordinatorKey, u64>,
+        started: u64,
+        settings: &CoordinatorSettings,
+    ) -> Gathered {
+        let mut gathered = Gathered::default();
+        for recorder in &self.others {
+            let since = next_since.get(&recorder.key).copied().unwrap_or_default();
+            let taken = self
+                .take_in_from(recorder, since, settings.catch_up_max_pages, &mut gathered)
+                .await;
+            if let Err(error) = taken {
+                eprintln!("catching up: {}: {error}", recorder.url);
+                continue;
+            }
+            gathered.answered.push(recorder.key);
+            next_since.insert(
+                recorder.key,
+                not_before(started, settings.max_record_age, started),
+            );
+        }
+        gathered
+    }
+
+    /// The time from which recorders are asked for spends at start: when this
     /// coordinator was last running, less `clock_difference`, since the
     /// recorders date spends by their own clocks. Never before the oldest
     /// month whose tokens can still be spent, which is as far back as any
     /// recorder keeps spends.
     async fn start_of_gap(&self, clock_difference: Duration, now: u64) -> u64 {
-        let oldest_valid = month_of(now).saturating_sub(1) * MONTH_SECONDS;
         let last_seen = match self.tokens.last_seen().await {
             Ok(last_seen) => last_seen,
             Err(error) => {
@@ -232,12 +348,11 @@ impl CatchUp {
                 None
             }
         };
+        // Never run: the oldest time there is.
         let Some(last_seen) = last_seen else {
-            return oldest_valid;
+            return not_before(0, clock_difference, now);
         };
-        last_seen
-            .saturating_sub(clock_difference.as_secs())
-            .max(oldest_valid)
+        not_before(last_seen, clock_difference, now)
     }
 
     /// Asks the other coordinators for their spends since `since` until
@@ -253,7 +368,9 @@ impl CatchUp {
                 if gathered.answered.contains(&recorder.key) {
                     continue;
                 }
-                let taken = self.take_in_from(recorder, since, &mut gathered).await;
+                let taken = self
+                    .take_in_from(recorder, since, settings.catch_up_max_pages, &mut gathered)
+                    .await;
                 match taken {
                     Ok(()) => gathered.answered.push(recorder.key),
                     Err(error) => eprintln!("catching up: {}: {error}", recorder.url),
@@ -270,15 +387,17 @@ impl CatchUp {
         }
     }
 
-    /// Reads every page `recorder` has since `since` and takes in its spends.
+    /// Reads the pages `recorder` has since `since`, at most `max_pages` of
+    /// them, and takes in their spends.
     async fn take_in_from(
         &self,
         recorder: &ListedCoordinator,
         since: u64,
+        max_pages: usize,
         gathered: &mut Gathered,
     ) -> Result<(), CatchUpError> {
         let mut after = 0;
-        loop {
+        for _ in 0..max_pages {
             let page = self.fetch_page(recorder, since, after).await?;
             for request in &page.spends {
                 self.take_in_spend(&recorder.key, request, gathered).await?;
@@ -293,6 +412,10 @@ impl CatchUp {
             }
             after = next;
         }
+        // Pages that do move on can still go on for ever, such as a recorder
+        // repeating valid spends, and each page costs this coordinator a
+        // request and the checks of up to 500 spends.
+        Err(CatchUpError::TooManyPages)
     }
 
     /// One page of the spends `recorder` holds of this coordinator's tokens.
@@ -362,14 +485,15 @@ impl CatchUp {
             .tokens
             .take_in(token, node_id, month_of(unix_now()))
             .await?;
-        if taken != TakenIn::Uncredited {
+        let TakenIn::Uncredited { recorded_here } = taken else {
             return Ok(());
-        }
+        };
         let held = gathered
             .uncredited
             .entry((token.month, token.message))
             .or_insert_with(|| Held {
                 node_id: *node_id,
+                recorded_here,
                 recorder_count: recorders.len(),
                 other_recorders,
                 holders: Vec::new(),
@@ -443,14 +567,26 @@ mod tests {
         earnings: Arc<Earnings>,
     }
 
+    /// A URL nothing listens on.
+    const NO_ONE_THERE: &str = "http://127.0.0.1:1";
+
     fn listed(key: CoordinatorKey) -> ListedCoordinator {
+        listed_at(key, NO_ONE_THERE)
+    }
+
+    fn listed_at(key: CoordinatorKey, url: &str) -> ListedCoordinator {
         ListedCoordinator {
             key,
-            url: "http://127.0.0.1:1".into(),
+            url: url.into(),
         }
     }
 
     fn returning() -> Returning {
+        returning_at(NO_ONE_THERE, NO_ONE_THERE)
+    }
+
+    /// Like [`returning`], with the recorders at the given URLs.
+    fn returning_at(first_recorder_url: &str, second_recorder_url: &str) -> Returning {
         let directory = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[1; 32]);
         let own_key = CoordinatorKey(key.verifying_key().to_bytes());
@@ -458,8 +594,8 @@ mod tests {
             version: 1,
             coordinators: vec![
                 listed(own_key),
-                listed(FIRST_RECORDER),
-                listed(SECOND_RECORDER),
+                listed_at(FIRST_RECORDER, first_recorder_url),
+                listed_at(SECOND_RECORDER, second_recorder_url),
             ],
         };
         let tokens = Arc::new(TokenIssuer::open(directory.path(), own_key).unwrap());
@@ -513,6 +649,16 @@ mod tests {
         month_of(unix_now())
     }
 
+    /// What the node made of `seed` asking this coordinator to spend `token`
+    /// comes to, for a token whose earnings are due at once.
+    async fn spend(returning: &Returning, token: &Token, seed: u8) -> Spent {
+        returning
+            .tokens
+            .spend(token, &node(seed), this_month(), true)
+            .await
+            .unwrap()
+    }
+
     /// Hands over `request` as `recorder` did, and notes that these
     /// recorders answered.
     async fn hand_over(
@@ -555,10 +701,10 @@ mod tests {
 
         // Another node finds the token spent, the node itself is told so
         // again, and neither asking credits it a second time.
-        let by_another = returning.tokens.spend(&token, &node(2), this_month()).await;
-        let by_the_node = returning.tokens.spend(&token, &node(1), this_month()).await;
-        assert_eq!(by_another.unwrap(), Spent::Before);
-        assert_eq!(by_the_node.unwrap(), Spent::Again);
+        let by_another = spend(&returning, &token, 2).await;
+        let by_the_node = spend(&returning, &token, 1).await;
+        assert_eq!(by_another, Spent::Before);
+        assert_eq!(by_the_node, Spent::Again);
         assert_eq!(earned(&returning, node(1)).await, MICROTOKENS_PER_TOKEN);
     }
 
@@ -582,12 +728,12 @@ mod tests {
 
         // The second recorder answered without it, so the node did not get
         // its majority; the token still belongs to the node that was first.
-        let by_another = returning.tokens.spend(&token, &node(2), this_month()).await;
-        assert_eq!(by_another.unwrap(), Spent::Before);
+        let by_another = spend(&returning, &token, 2).await;
+        assert_eq!(by_another, Spent::Before);
         assert_eq!(earned(&returning, node(1)).await, 0);
         // If the node asks here itself, that credits it.
-        let by_the_node = returning.tokens.spend(&token, &node(1), this_month()).await;
-        assert_eq!(by_the_node.unwrap(), Spent::Now);
+        let by_the_node = spend(&returning, &token, 1).await;
+        assert_eq!(by_the_node, Spent::Now);
     }
 
     #[tokio::test]
@@ -643,11 +789,7 @@ mod tests {
         let token = returning.tokens.mint_own(this_month()).await.unwrap();
         // The node's request reached this coordinator before it went down,
         // and credited it as the route does.
-        returning
-            .tokens
-            .spend(&token, &node(1), this_month())
-            .await
-            .unwrap();
+        spend(&returning, &token, 1).await;
         returning
             .earnings
             .hold(&node(1), MICROTOKENS_PER_TOKEN, unix_now(), unix_now() + 1)
@@ -679,8 +821,7 @@ mod tests {
             .credit_confirmed(&gathered, unix_now())
             .await;
 
-        let spent = returning.tokens.spend(&token, &node(2), this_month()).await;
-        assert_eq!(spent.unwrap(), Spent::Now);
+        assert_eq!(spend(&returning, &token, 2).await, Spent::Now);
     }
 
     #[tokio::test]
@@ -737,8 +878,7 @@ mod tests {
             .await;
 
         for token in &genuine {
-            let spent = returning.tokens.spend(token, &node(4), month).await;
-            assert_eq!(spent.unwrap(), Spent::Now);
+            assert_eq!(spend(&returning, token, 4).await, Spent::Now);
         }
         assert_eq!(earned(&returning, node(1)).await, 0);
     }
@@ -788,5 +928,222 @@ mod tests {
         assert!(catch_up_with(Some(alone)).gate().is_open());
         // Tokens of a coordinator that is not listed have no recorders.
         assert!(catch_up_with(Some(not_listed)).gate().is_open());
+    }
+
+    /// A spend by node 1 of a token with three recorders, held by `holders`
+    /// of the two recorders other than this coordinator.
+    fn held_by(recorded_here: bool, holders: &[CoordinatorKey]) -> Held {
+        Held {
+            node_id: node(1),
+            recorded_here,
+            recorder_count: 3,
+            other_recorders: vec![FIRST_RECORDER, SECOND_RECORDER],
+            holders: holders.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_spend_made_here_needs_one_recorder_that_holds_it_and_no_other() {
+        // The node's majority is this coordinator's "spent now" and one more.
+        let none_holds_it = answered(&[FIRST_RECORDER, SECOND_RECORDER]);
+        let one_holds_it = answered(&[FIRST_RECORDER]);
+
+        assert!(!none_holds_it.is_confirmed(&held_by(true, &[])));
+        // A recorder that could not be asked shows nothing either way.
+        assert!(!one_holds_it.is_confirmed(&held_by(true, &[])));
+        assert!(one_holds_it.is_confirmed(&held_by(true, &[FIRST_RECORDER])));
+    }
+
+    #[test]
+    fn a_spend_taken_in_needs_the_majority_among_the_other_recorders() {
+        let both_asked = answered(&[FIRST_RECORDER, SECOND_RECORDER]);
+        let one_asked = answered(&[FIRST_RECORDER]);
+
+        // Both asked: both must hold it.
+        assert!(!both_asked.is_confirmed(&held_by(false, &[FIRST_RECORDER])));
+        assert!(both_asked.is_confirmed(&held_by(false, &[FIRST_RECORDER, SECOND_RECORDER])));
+        // One could not be asked, so it may hold it.
+        assert!(one_asked.is_confirmed(&held_by(false, &[FIRST_RECORDER])));
+    }
+
+    #[tokio::test]
+    async fn a_spend_the_node_made_here_is_credited_when_a_later_pass_finds_a_recorder_with_it() {
+        let returning = returning();
+        let token = returning.tokens.mint_own(this_month()).await.unwrap();
+        let spent = returning
+            .tokens
+            .spend(&token, &node(1), this_month(), false)
+            .await;
+        assert_eq!(spent.unwrap(), Spent::NowAwaitingRecorder);
+
+        // Nobody holds it: the node did not get its majority, and so far the
+        // operator is owed nothing.
+        let none_holds_it = answered(&[FIRST_RECORDER, SECOND_RECORDER]);
+        returning
+            .catch_up
+            .credit_confirmed(&none_holds_it, unix_now())
+            .await;
+        assert_eq!(earned(&returning, node(1)).await, 0);
+
+        // The node's retry reached a recorder, which the next pass finds.
+        let mut one_holds_it = answered(&[FIRST_RECORDER]);
+        hand_over(
+            &returning,
+            &mut one_holds_it,
+            FIRST_RECORDER,
+            &spend_by(1, &token),
+        )
+        .await;
+        returning
+            .catch_up
+            .credit_confirmed(&one_holds_it, unix_now())
+            .await;
+        returning
+            .catch_up
+            .credit_confirmed(&one_holds_it, unix_now())
+            .await;
+
+        assert_eq!(earned(&returning, node(1)).await, MICROTOKENS_PER_TOKEN);
+    }
+
+    /// Binds a port for a fake recorder and returns it with its URL.
+    async fn bind() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    /// Serves `pages` pages that each hold `spend` on `listener`, whoever
+    /// asks and whatever for, the last without a following page, as a
+    /// recorder repeating a valid spend would; `usize::MAX` pages never end.
+    /// Returns the count of requests it got.
+    fn serve_pages(
+        listener: tokio::net::TcpListener,
+        spend: Signed<SpendRequest>,
+        pages: usize,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = requests.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(query): axum::Json<Signed<RecordedSpendsQuery>>| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                // The page that follows the one after which `after` asks.
+                let next_page = query.body.after + 1;
+                let page = RecordedSpends {
+                    spends: vec![spend.clone()],
+                    next: (next_page < pages as u64).then_some(next_page),
+                };
+                async move { axum::Json(page) }
+            },
+        ));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        requests
+    }
+
+    #[tokio::test]
+    async fn a_recorder_is_read_up_to_the_page_cap_and_no_further() {
+        let (listener, url) = bind().await;
+        let returning = returning_at(&url, NO_ONE_THERE);
+        let token = returning.tokens.mint_own(this_month()).await.unwrap();
+        let requests = serve_pages(listener, spend_by(1, &token), usize::MAX);
+        let recorder = returning.catch_up.others[0].clone();
+
+        let mut gathered = Gathered::default();
+        let read = returning
+            .catch_up
+            .take_in_from(&recorder, 0, 3, &mut gathered)
+            .await;
+
+        assert!(matches!(read, Err(CatchUpError::TooManyPages)));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        // What it read before the cap was taken in all the same.
+        assert!(
+            gathered
+                .uncredited
+                .contains_key(&(token.month, token.message))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorder_with_exactly_the_cap_in_pages_is_read_completely() {
+        let (listener, url) = bind().await;
+        let returning = returning_at(&url, NO_ONE_THERE);
+        let token = returning.tokens.mint_own(this_month()).await.unwrap();
+        let requests = serve_pages(listener, spend_by(1, &token), 3);
+        let recorder = returning.catch_up.others[0].clone();
+
+        let mut gathered = Gathered::default();
+        let read = returning
+            .catch_up
+            .take_in_from(&recorder, 0, 3, &mut gathered)
+            .await;
+        let one_short = returning
+            .catch_up
+            .take_in_from(&recorder, 0, 2, &mut gathered)
+            .await;
+
+        assert!(read.is_ok());
+        assert_eq!(requests.load(Ordering::SeqCst), 3 + 2);
+        assert!(matches!(one_short, Err(CatchUpError::TooManyPages)));
+    }
+
+    #[tokio::test]
+    async fn a_pass_does_not_count_a_recorder_it_stopped_reading_as_having_answered() {
+        let (listener, url) = bind().await;
+        let returning = returning_at(&url, NO_ONE_THERE);
+        let token = returning.tokens.mint_own(this_month()).await.unwrap();
+        serve_pages(listener, spend_by(1, &token), usize::MAX);
+        let settings = CoordinatorSettings {
+            catch_up_max_pages: 2,
+            ..CoordinatorSettings::default()
+        };
+        let mut next_since = HashMap::from([(FIRST_RECORDER, 5), (SECOND_RECORDER, 5)]);
+
+        let gathered = returning
+            .catch_up
+            .read_once(&mut next_since, unix_now(), &settings)
+            .await;
+
+        assert!(gathered.answered.is_empty());
+        // Both are read from the same time again next pass.
+        assert_eq!(next_since[&FIRST_RECORDER], 5);
+        assert_eq!(next_since[&SECOND_RECORDER], 5);
+    }
+
+    #[tokio::test]
+    async fn a_spend_missed_while_running_is_taken_in_and_credited_at_the_next_pass() {
+        let (listener, url) = bind().await;
+        let returning = returning_at(&url, NO_ONE_THERE);
+        let token = returning.tokens.mint_own(this_month()).await.unwrap();
+        serve_pages(listener, spend_by(1, &token), 1);
+        let settings = CoordinatorSettings::default();
+        let mut next_since = HashMap::from([(FIRST_RECORDER, 5), (SECOND_RECORDER, 5)]);
+        let started = unix_now();
+
+        // The first recorder holds a spend this coordinator never heard of;
+        // the second could not be asked.
+        let gathered = returning
+            .catch_up
+            .read_once(&mut next_since, started, &settings)
+            .await;
+        returning
+            .catch_up
+            .credit_confirmed(&gathered, started)
+            .await;
+
+        assert_eq!(gathered.answered, vec![FIRST_RECORDER]);
+        // The next pass starts where this one did, less the clock difference,
+        // for the recorder that was read, and stays for the one that was not.
+        let clock_difference = settings.max_record_age;
+        assert_eq!(
+            next_since[&FIRST_RECORDER],
+            not_before(started, clock_difference, started)
+        );
+        assert_eq!(next_since[&SECOND_RECORDER], 5);
+        // The token is the node's, and the operator is credited once.
+        assert_eq!(spend(&returning, &token, 2).await, Spent::Before);
+        assert_eq!(earned(&returning, node(1)).await, MICROTOKENS_PER_TOKEN);
     }
 }

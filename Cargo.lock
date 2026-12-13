@@ -1352,6 +1352,7 @@ dependencies = [
  "mesh-node",
  "reed-solomon-simd",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -29,7 +29,9 @@
 //! which check the token against the issuer's keys from the mesh
 //! ([`issuer_keys`]) and keep the node's signed request ([`spend_records`]).
 //! A coordinator that was offline takes in the spends the others recorded of
-//! its tokens before it answers new ones ([`catch_up`]).
+//! its tokens before it answers new ones, and goes on reading them every
+//! snapshot, which is also when it credits operators for spends a recorder
+//! confirms ([`catch_up`]).
 //! An account that stops taking
 //! tokens gets warned by email before its data expires. Accounts also file
 //! their mailbox key here, so others can look it up by email. Web pages,

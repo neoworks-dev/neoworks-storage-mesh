@@ -11,12 +11,15 @@
 //! spent twice but a node that asks again is told the same as the first time;
 //! a month's spent list is deleted once its tokens can no longer be spent.
 //!
-//! The spent list also takes in spends that other coordinators recorded while
-//! this one was offline ([`TokenIssuer::take_in`]). Each spent token is
-//! marked as credited once the node's earnings for it were held, so a spend
-//! taken in is credited exactly once, whichever of the node's own request and
-//! the catch-up gets to it first. A small table remembers when the
-//! coordinator was last running, which is where catching up starts from.
+//! The spent list also takes in spends that other coordinators recorded
+//! without this one ([`TokenIssuer::take_in`]). Each spent token is marked as
+//! credited once the node's earnings for it were held, so a spend is credited
+//! exactly once, whichever of the node's own request and the catch-up gets to
+//! it first. A spend the node made here waits for credit too when the token
+//! has other recorders: only a recorder holding the node's request shows that
+//! the node got its majority ([`TokenIssuer::spend`]). A small table remembers
+//! when the coordinator was last running, which is where catching up starts
+//! from.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -62,12 +65,18 @@ pub enum IssueError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Spent {
     /// It was valid and is spent now, and the node's earnings for it are due:
-    /// either the token was not spent before, or it was taken in from other
-    /// recorders without earnings and the node has now asked for itself.
+    /// either the token needs no other recorder, or it was taken in from
+    /// another recorder without earnings and the node has now asked for
+    /// itself, which with that recorder is the node's majority.
     Now,
-    /// The same node spent it before and was credited then. The node is told
-    /// it was spent now again, since the other recorders may not have heard
-    /// its first try, but it earns nothing a second time.
+    /// It was valid and is spent now, but the node's earnings wait until a
+    /// recorder shows that the node got its majority. The node is told it was
+    /// spent now all the same.
+    NowAwaitingRecorder,
+    /// The same node spent it before. The node is told it was spent now
+    /// again, since the other recorders may not have heard its first try, but
+    /// it earns nothing for it here: it was credited then, or is still
+    /// waiting for a recorder.
     Again,
     /// Another node spent it before.
     Before,
@@ -80,8 +89,9 @@ pub enum Spent {
 #[derive(Debug, PartialEq, Eq)]
 pub enum TakenIn {
     /// The token is spent by this node in the spent list, and its earnings
-    /// were not credited yet.
-    Uncredited,
+    /// were not credited yet. `recorded_here` says whether the node asked this
+    /// coordinator itself, so that it has already said "spent now".
+    Uncredited { recorded_here: bool },
     /// The token is spent in the list already with its earnings credited, or
     /// by another node, which wins since it was recorded here first.
     Settled,
@@ -120,9 +130,12 @@ impl TokenIssuer {
                  message  BLOB NOT NULL,
                  node_id  TEXT NOT NULL,
                  -- Whether the node's earnings for the token were held. Spends
-                 -- the node made here are credited at once; those taken in
-                 -- from other recorders wait until they are confirmed.
+                 -- wait for a recorder to confirm them unless the token has
+                 -- no other recorder.
                  credited INTEGER NOT NULL DEFAULT 1,
+                 -- Whether the node asked this coordinator itself, as opposed
+                 -- to the spend being taken in from another recorder.
+                 recorded_here INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (month, message)
              );
              CREATE TABLE IF NOT EXISTS last_seen (
@@ -290,11 +303,18 @@ impl TokenIssuer {
     }
 
     /// Spends `token` for the node `node_id` at `current_month`, once.
+    ///
+    /// With `credit_at_once` the node's earnings are due when it is spent
+    /// ([`Spent::Now`]). Without, they wait until a recorder shows that the
+    /// node got its majority, since this coordinator saying "spent now" is
+    /// only one of the two answers it needs: a node that did not get the
+    /// other has not accepted the token and is owed nothing.
     pub async fn spend(
         &self,
         token: &Token,
         node_id: &NodeId,
         current_month: u64,
+        credit_at_once: bool,
     ) -> Result<Spent, IssueError> {
         // Only the issuer keeps the spent list of its tokens. Recording
         // another coordinator's token here would let it be spent once at
@@ -313,8 +333,14 @@ impl TokenIssuer {
             return Ok(Spent::Invalid);
         }
         let inserted = connection.execute(
-            "INSERT OR IGNORE INTO spent (month, message, node_id) VALUES (?1, ?2, ?3)",
-            params![token.month, token.message, node_id.to_string()],
+            "INSERT OR IGNORE INTO spent (month, message, node_id, credited)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                token.month,
+                token.message,
+                node_id.to_string(),
+                credit_at_once
+            ],
         )?;
         // Tokens of older months can no longer be spent, so neither can
         // their spent list say anything.
@@ -322,8 +348,11 @@ impl TokenIssuer {
             "DELETE FROM spent WHERE month + 1 < ?1",
             params![current_month],
         )?;
-        if inserted == 1 {
+        if inserted == 1 && credit_at_once {
             return Ok(Spent::Now);
+        }
+        if inserted == 1 {
+            return Ok(Spent::NowAwaitingRecorder);
         }
         let spent_by: String = connection.query_row(
             "SELECT node_id FROM spent WHERE month = ?1 AND message = ?2",
@@ -334,12 +363,14 @@ impl TokenIssuer {
             return Ok(Spent::Before);
         }
         // A node whose answer was lost asks again. Telling it "before" would
-        // burn a token that only some of the recorders took. If the spend
-        // was taken in from them without earnings, the node's own request
-        // is what credits it.
+        // burn a token that only some of the recorders took. A spend taken in
+        // from a recorder has that recorder behind it, so the node's own
+        // request is the second answer it needed and credits it. One the
+        // node made here earlier has no recorder behind it yet, and asking
+        // again shows nothing.
         let credited_now = connection.execute(
             "UPDATE spent SET credited = 1
-             WHERE month = ?1 AND message = ?2 AND credited = 0",
+             WHERE month = ?1 AND message = ?2 AND credited = 0 AND recorded_here = 0",
             params![token.month, token.message],
         )?;
         if credited_now == 1 {
@@ -381,17 +412,18 @@ impl TokenIssuer {
             return Ok(TakenIn::Invalid);
         }
         connection.execute(
-            "INSERT OR IGNORE INTO spent (month, message, node_id, credited)
-             VALUES (?1, ?2, ?3, 0)",
+            "INSERT OR IGNORE INTO spent (month, message, node_id, credited, recorded_here)
+             VALUES (?1, ?2, ?3, 0, 0)",
             params![token.month, token.message, node_id.to_string()],
         )?;
-        let (spent_by, credited): (String, bool) = connection.query_row(
-            "SELECT node_id, credited FROM spent WHERE month = ?1 AND message = ?2",
+        let (spent_by, credited, recorded_here): (String, bool, bool) = connection.query_row(
+            "SELECT node_id, credited, recorded_here FROM spent
+             WHERE month = ?1 AND message = ?2",
             params![token.month, token.message],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         if spent_by == node_id.to_string() && !credited {
-            return Ok(TakenIn::Uncredited);
+            return Ok(TakenIn::Uncredited { recorded_here });
         }
         Ok(TakenIn::Settled)
     }
@@ -552,6 +584,12 @@ mod tests {
         NodeId::of(&[byte; 32])
     }
 
+    /// What spending `token` in month 7 for the node made of `byte` came to,
+    /// for a token whose earnings are due at once.
+    async fn spend(issuer: &TokenIssuer, token: &Token, byte: u8) -> Spent {
+        issuer.spend(token, &node(byte), 7, true).await.unwrap()
+    }
+
     /// Whether marking the spend of `token` by `node_id` credited was news.
     async fn mark_credited(issuer: &TokenIssuer, token: &Token, node_id: NodeId) -> bool {
         issuer
@@ -566,11 +604,8 @@ mod tests {
         let token = issuer.mint_own(7).await.unwrap();
 
         assert_eq!(token.issuer, OWN_KEY);
-        assert_eq!(issuer.spend(&token, &node(1), 7).await.unwrap(), Spent::Now);
-        assert_eq!(
-            issuer.spend(&token, &node(2), 7).await.unwrap(),
-            Spent::Before
-        );
+        assert_eq!(spend(&issuer, &token, 1).await, Spent::Now);
+        assert_eq!(spend(&issuer, &token, 2).await, Spent::Before);
     }
 
     #[tokio::test]
@@ -578,17 +613,11 @@ mod tests {
         let (_directory, issuer) = issuer();
         let token = issuer.mint_own(7).await.unwrap();
 
-        issuer.spend(&token, &node(1), 7).await.unwrap();
+        spend(&issuer, &token, 1).await;
 
-        assert_eq!(
-            issuer.spend(&token, &node(1), 7).await.unwrap(),
-            Spent::Again
-        );
+        assert_eq!(spend(&issuer, &token, 1).await, Spent::Again);
         // Another node still finds it spent, whichever asked first.
-        assert_eq!(
-            issuer.spend(&token, &node(2), 7).await.unwrap(),
-            Spent::Before
-        );
+        assert_eq!(spend(&issuer, &token, 2).await, Spent::Before);
     }
 
     #[tokio::test]
@@ -597,10 +626,33 @@ mod tests {
         let mut token = issuer.mint_own(7).await.unwrap();
         token.issuer = CoordinatorKey([2; 32]);
 
+        assert_eq!(spend(&issuer, &token, 1).await, Spent::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_spend_waiting_for_a_recorder_is_credited_once_one_confirms_it() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+
+        let first = issuer.spend(&token, &node(1), 7, false).await.unwrap();
+        // Asking again, even often, confirms nothing: no recorder is behind
+        // the node's request.
+        let again = issuer.spend(&token, &node(1), 7, false).await.unwrap();
+        let by_another = issuer.spend(&token, &node(2), 7, false).await.unwrap();
+        // A recorder handing over the same spend is what confirms it.
+        let found = issuer.take_in(&token, &node(1), 7).await.unwrap();
+
+        assert_eq!(first, Spent::NowAwaitingRecorder);
+        assert_eq!(again, Spent::Again);
+        assert_eq!(by_another, Spent::Before);
         assert_eq!(
-            issuer.spend(&token, &node(1), 7).await.unwrap(),
-            Spent::Invalid
+            found,
+            TakenIn::Uncredited {
+                recorded_here: true
+            }
         );
+        assert!(mark_credited(&issuer, &token, node(1)).await);
+        assert!(!mark_credited(&issuer, &token, node(1)).await);
     }
 
     #[tokio::test]
@@ -611,11 +663,21 @@ mod tests {
         let taken = issuer.take_in(&token, &node(1), 7).await.unwrap();
         let taken_again = issuer.take_in(&token, &node(1), 7).await.unwrap();
         // Another node finds the token spent, and is not credited for it.
-        let spent_by_another = issuer.spend(&token, &node(2), 7).await.unwrap();
+        let spent_by_another = spend(&issuer, &token, 2).await;
         let other_taken_in = issuer.take_in(&token, &node(2), 7).await.unwrap();
 
-        assert_eq!(taken, TakenIn::Uncredited);
-        assert_eq!(taken_again, TakenIn::Uncredited);
+        assert_eq!(
+            taken,
+            TakenIn::Uncredited {
+                recorded_here: false
+            }
+        );
+        assert_eq!(
+            taken_again,
+            TakenIn::Uncredited {
+                recorded_here: false
+            }
+        );
         assert_eq!(spent_by_another, Spent::Before);
         assert_eq!(other_taken_in, TakenIn::Settled);
         // The first to credit it is the one that holds the earnings.
@@ -634,8 +696,9 @@ mod tests {
         let token = issuer.mint_own(7).await.unwrap();
         issuer.take_in(&token, &node(1), 7).await.unwrap();
 
-        let first = issuer.spend(&token, &node(1), 7).await.unwrap();
-        let second = issuer.spend(&token, &node(1), 7).await.unwrap();
+        // Even when the token would wait for a recorder: one handed it over.
+        let first = issuer.spend(&token, &node(1), 7, false).await.unwrap();
+        let second = issuer.spend(&token, &node(1), 7, false).await.unwrap();
 
         assert_eq!(first, Spent::Now);
         assert_eq!(second, Spent::Again);
@@ -646,7 +709,7 @@ mod tests {
     async fn a_spend_made_here_is_not_taken_in_for_credit_again() {
         let (_directory, issuer) = issuer();
         let token = issuer.mint_own(7).await.unwrap();
-        issuer.spend(&token, &node(1), 7).await.unwrap();
+        spend(&issuer, &token, 1).await;
 
         let taken = issuer.take_in(&token, &node(1), 7).await.unwrap();
 
@@ -686,7 +749,7 @@ mod tests {
         );
         // None of them is in the spent list, and no key was made for a
         // month that had none.
-        assert_eq!(issuer.spend(&token, &node(2), 7).await.unwrap(), Spent::Now);
+        assert_eq!(spend(&issuer, &token, 2).await, Spent::Now);
         let key = issuer.existing_public_key(8, TokenKind::Paid).await;
         assert_eq!(key.unwrap(), None);
     }

@@ -81,6 +81,12 @@ pub struct CoordinatorSettings {
     /// was away. It does not answer new spends of paid tokens until enough
     /// have ([`crate::catch_up`]).
     pub catch_up_retry: Duration,
+    /// The most pages of recorded spends the coordinator reads from one other
+    /// coordinator in one pass, at start and then every `publish_interval`.
+    /// A page holds up to `MAX_RECORDED_SPENDS_PER_PAGE` spends; a coordinator
+    /// that goes on answering with more, such as one repeating valid spends,
+    /// is not read further and counts as not having answered.
+    pub catch_up_max_pages: usize,
 }
 
 impl Default for CoordinatorSettings {
@@ -99,7 +105,8 @@ impl Default for CoordinatorSettings {
     /// each while a new month's tokens wait only briefly; a returning
     /// coordinator asks the others that did not answer again every 10
     /// seconds, since a node that gets no answer from it counts it as down
-    /// meanwhile.
+    /// meanwhile; at most 100 pages, 50,000 spends, from one coordinator per
+    /// pass, which is far more than an hour of spends of one issuer's tokens.
     fn default() -> Self {
         CoordinatorSettings {
             probe_interval: Duration::from_secs(5 * 60),
@@ -125,6 +132,7 @@ impl Default for CoordinatorSettings {
             final_warning_before: Duration::from_secs(3 * 24 * 60 * 60),
             issuer_key_retry: Duration::from_secs(30),
             catch_up_retry: Duration::from_secs(10),
+            catch_up_max_pages: 100,
         }
     }
 }

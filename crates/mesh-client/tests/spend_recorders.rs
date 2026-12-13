@@ -2,7 +2,9 @@
 //! while its issuer is offline, a token pays only one node, a node whose first
 //! try failed can try again, and allowance tokens still need their issuer.
 //! An issuer that comes back takes in the spends recorded meanwhile, checks
-//! them itself, and does not answer new spends before.
+//! them itself, and does not answer new spends before. While it runs it reads
+//! the other coordinators again, takes in the spends its own request missed,
+//! and credits operators only for spends a recorder confirms.
 
 mod test_nodes;
 
@@ -27,6 +29,7 @@ use mesh_core::tokens::{
 };
 use mesh_node::{NodeSettings, Registration, TokenSettings, register};
 use reqwest::StatusCode;
+use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 use test_nodes::{TestNode, start_nodes};
 use tokio::net::TcpListener;
@@ -261,6 +264,37 @@ impl Mesh {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("coordinator {index} never took paid spends again");
+    }
+
+    /// How many tokens' earnings the coordinator `index` holds for the node
+    /// of `key`, which it counts as zero while its database is busy.
+    fn earnings_held_for(&self, index: usize, key: &SigningKey) -> usize {
+        let path = self.coordinators[index].directory.path();
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let Ok(connection) = Connection::open_with_flags(path.join("earnings.sqlite3"), flags)
+        else {
+            return 0;
+        };
+        let node_id = NodeId::of(&key.verifying_key().to_bytes());
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM held WHERE node_id = ?1",
+                [node_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    /// Waits until the coordinator `index` holds earnings of `count` tokens
+    /// for the node of `key`, within ten seconds.
+    async fn wait_for_earnings(&self, index: usize, key: &SigningKey, count: usize) {
+        for _ in 0..100 {
+            if self.earnings_held_for(index, key) == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("coordinator {index} never held earnings of {count} tokens for the node");
     }
 
     /// Pays a new tab on the node `node` with `tokens`.
@@ -651,4 +685,68 @@ async fn a_returning_issuer_does_not_believe_recorders_that_hand_over_forged_spe
     for fake in fakes {
         fake.abort();
     }
+}
+
+/// The key of a node that no coordinator lists, so that the earnings held
+/// for it are only those of the spends a test makes, not of the coordinators'
+/// own audit tokens, which they spend at every listed node.
+fn unlisted_node_key() -> SigningKey {
+    SigningKey::from_bytes(&[77; 32])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_the_issuer_missed_while_running_is_taken_in_and_credited() {
+    let mesh = start_mesh(3).await;
+    let tokens = mesh.tokens(TokenKind::Paid, 1).await;
+    mesh.wait_for_token_keys().await;
+    let http = reqwest::Client::new();
+    let node_key = unlisted_node_key();
+    let request = signed_spend(&node_key, &tokens[0]);
+
+    // The node's request to the issuer failed, but both other recorders took
+    // the spend, so the node accepted the token.
+    for recorder in &spend_recorders(&tokens[0], &mesh.list)[1..] {
+        let at_recorder = post_spend(&http, &recorder.url, RECORD_ROUTE, &request).await;
+        assert_eq!(at_recorder, (StatusCode::OK, Some(true)));
+    }
+
+    // A later pass of the issuer reads them and credits the node's operator.
+    mesh.wait_for_earnings(0, &node_key, 1).await;
+    let other_node = signed_spend(&mesh.nodes[2].key, &tokens[0]);
+    let by_another = post_spend(&http, mesh.url(0), SPEND_ROUTE, &other_node).await;
+    assert_eq!(by_another, (StatusCode::OK, Some(false)));
+    // Passes go on reading the same spends, which credit it only once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mesh.earnings_held_for(0, &node_key), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spend_made_at_the_issuer_earns_only_once_a_recorder_holds_it_too() {
+    let mesh = start_mesh(3).await;
+    let tokens = mesh.tokens(TokenKind::Paid, 2).await;
+    mesh.wait_for_token_keys().await;
+    mesh.wait_until_taking_paid_spends(0, &tokens[1]).await;
+    let http = reqwest::Client::new();
+    let node_key = unlisted_node_key();
+    let request = signed_spend(&node_key, &tokens[0]);
+
+    // The issuer says "spent now", but no recorder has heard of the node, so
+    // it has not got its majority: it did not accept the token, and its
+    // operator is owed nothing however many passes go by.
+    let at_issuer = post_spend(&http, mesh.url(0), SPEND_ROUTE, &request).await;
+    assert_eq!(at_issuer, (StatusCode::OK, Some(true)));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(mesh.earnings_held_for(0, &node_key), 0);
+
+    // The node tries again and a recorder takes it: now it has a majority.
+    let recorder = spend_recorders(&tokens[0], &mesh.list)[1];
+    let at_recorder = post_spend(&http, &recorder.url, RECORD_ROUTE, &request).await;
+    assert_eq!(at_recorder, (StatusCode::OK, Some(true)));
+    mesh.wait_for_earnings(0, &node_key, 1).await;
+
+    // Asking the issuer again earns nothing more.
+    let again = post_spend(&http, mesh.url(0), SPEND_ROUTE, &request).await;
+    assert_eq!(again, (StatusCode::OK, Some(true)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mesh.earnings_held_for(0, &node_key), 1);
 }

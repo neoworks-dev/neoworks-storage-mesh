@@ -35,4 +35,5 @@ x25519-dalek.workspace = true
 axum.workspace = true
 mesh-coordinator.workspace = true
 mesh-node.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
