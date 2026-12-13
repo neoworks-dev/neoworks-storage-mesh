@@ -12,8 +12,9 @@ use mesh_core::PieceId;
 use mesh_core::merkle::SegmentProof;
 use mesh_core::pointer::Pointer;
 use mesh_core::protocol::{
-    BATCH_LEASE_ROUTE, BatchRenewRequest, BatchRenewResponse, ChallengeRequest, ChallengeResponse,
-    IDENTITY_ROUTE, LeaseResponse, NodeIdentity, PointerConflict, challenge_path, lease_path,
+    BATCH_LEASE_ROUTE, BATCH_POINTER_ROUTE, BatchPointerRequest, BatchPointerResponse,
+    BatchRenewRequest, BatchRenewResponse, ChallengeRequest, ChallengeResponse, IDENTITY_ROUTE,
+    LeaseResponse, MAX_BATCH_POINTERS, NodeIdentity, PointerConflict, challenge_path, lease_path,
     piece_path, pointer_path,
 };
 use mesh_core::tabs::{OpenTabRequest, TabResponse, tab_path, tab_pieces_path};
@@ -260,14 +261,63 @@ impl NodeClient {
             return Err(refused(node, response).await);
         }
         let pointer: Pointer = read_json(node, response).await?;
-        // A node could hand back another owner's record, or one it made up;
-        // only a genuine record of the owner asked for counts.
-        if pointer.owner != *owner || pointer.verify().is_err() {
-            return Err(NodeRequestError::ForgedPointer {
+        check_pointer(node, owner, &pointer)?;
+        Ok(Some(pointer))
+    }
+
+    /// The pointer `node` holds for each of `owners`, in the order asked, or
+    /// `None` where it holds none. Every pointer is checked as in
+    /// [`NodeClient::get_pointer`]; one forged record fails the whole answer,
+    /// since the node cannot be trusted for the rest either.
+    ///
+    /// More owners than a node answers in one request are sent as several.
+    pub async fn get_pointers(
+        &self,
+        node: &str,
+        owners: &[[u8; 32]],
+    ) -> Result<Vec<Option<Pointer>>, NodeRequestError> {
+        let mut pointers = Vec::with_capacity(owners.len());
+        for batch in owners.chunks(MAX_BATCH_POINTERS) {
+            pointers.extend(self.get_pointer_batch(node, batch).await?);
+        }
+        Ok(pointers)
+    }
+
+    /// One batch request of at most [`MAX_BATCH_POINTERS`] owners.
+    async fn get_pointer_batch(
+        &self,
+        node: &str,
+        owners: &[[u8; 32]],
+    ) -> Result<Vec<Option<Pointer>>, NodeRequestError> {
+        let request = BatchPointerRequest {
+            owners: owners.iter().map(hex::encode).collect(),
+        };
+        // A list of strings always serializes.
+        let body = serde_json::to_vec(&request).expect("a batch serializes");
+        let response = self
+            .http
+            .post(node_url(node, BATCH_POINTER_ROUTE))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|source| unreachable(node, source))?;
+        if !response.status().is_success() {
+            return Err(refused(node, response).await);
+        }
+        let answer: BatchPointerResponse = read_json(node, response).await?;
+        // A node answering for other owners than asked can't be matched up.
+        if answer.pointers.len() != owners.len() {
+            return Err(NodeRequestError::UnexpectedAnswer {
                 node: node.to_string(),
             });
         }
-        Ok(Some(pointer))
+        for (owner, pointer) in owners.iter().zip(&answer.pointers) {
+            if let Some(pointer) = pointer {
+                check_pointer(node, owner, pointer)?;
+            }
+        }
+        Ok(answer.pointers)
     }
 
     /// The HTTP client, for requests to coordinators.
@@ -431,6 +481,19 @@ async fn read_json<T: DeserializeOwned>(
     };
     let body = response.bytes().await.map_err(|_| unexpected())?;
     serde_json::from_slice(&body).map_err(|_| unexpected())
+}
+
+/// Whether `pointer`, handed back by `node` for `owner`, is a genuine record
+/// of that owner.
+fn check_pointer(node: &str, owner: &[u8; 32], pointer: &Pointer) -> Result<(), NodeRequestError> {
+    // A node could hand back another owner's record, or one it made up; only
+    // a genuine record of the owner asked for counts.
+    if pointer.owner != *owner || pointer.verify().is_err() {
+        return Err(NodeRequestError::ForgedPointer {
+            node: node.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The error for a response that is not a success, with the node's reason.

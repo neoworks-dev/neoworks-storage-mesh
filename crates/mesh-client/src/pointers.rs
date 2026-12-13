@@ -15,9 +15,12 @@
 //!
 //! Nodes check signatures, but any of them can hand out an older record or
 //! none at all. Reading therefore asks every copy, takes the highest version,
-//! and refuses anything older than the last version the device saw.
+//! and refuses anything older than the last version the device saw. Reading
+//! many pointers at once ([`read_pointers`]) asks each node a single time, for
+//! all the pointers it should hold.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -194,6 +197,67 @@ pub async fn read_pointer(
     });
     let answers: Vec<(String, Option<Pointer>)> =
         join_all(reads).await.into_iter().flatten().collect();
+    settle(answers, last_seen)
+}
+
+/// A pointer to read for [`read_pointers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerQuery {
+    /// The public key the pointer is filed under.
+    pub owner: [u8; 32],
+    /// The highest version this device has read or written before, as for
+    /// [`read_pointer`].
+    pub last_seen: Option<u64>,
+}
+
+/// Reads many pointers like [`read_pointer`] does one, but asks each node
+/// once for all the pointers it should hold among `queries`, instead of once
+/// per pointer. The results are in the order of `queries`.
+///
+/// A node that cannot be reached counts as neither holding nor lagging for
+/// every pointer asked of it, as for a single read.
+pub async fn read_pointers(
+    client: &NodeClient,
+    list: &NodeList,
+    queries: &[PointerQuery],
+) -> Vec<Result<PointerRead, ReadPointerError>> {
+    let asked_of = queries_by_node(queries, list);
+    let reads = asked_of.iter().map(|(url, indices)| async move {
+        let owners: Vec<[u8; 32]> = indices.iter().map(|&index| queries[index].owner).collect();
+        let pointers = client.get_pointers(url, &owners).await.ok()?;
+        Some((url, indices, pointers))
+    });
+    let mut answers: Vec<Vec<(String, Option<Pointer>)>> = vec![Vec::new(); queries.len()];
+    for (url, indices, pointers) in join_all(reads).await.into_iter().flatten() {
+        for (&index, pointer) in indices.iter().zip(pointers) {
+            answers[index].push((url.clone(), pointer));
+        }
+    }
+    queries
+        .iter()
+        .zip(answers)
+        .map(|(query, answers)| settle(answers, query.last_seen))
+        .collect()
+}
+
+/// For each node that holds a pointer of `queries`, the positions in
+/// `queries` of the pointers it holds.
+fn queries_by_node(queries: &[PointerQuery], list: &NodeList) -> HashMap<String, Vec<usize>> {
+    let mut asked_of: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, query) in queries.iter().enumerate() {
+        for node in pointer_nodes(&query.owner, list) {
+            asked_of.entry(node.url.clone()).or_default().push(index);
+        }
+    }
+    asked_of
+}
+
+/// The newest pointer among what the nodes answered, `answers` being each
+/// node's URL and its pointer or none, and the nodes that lag behind it.
+fn settle(
+    answers: Vec<(String, Option<Pointer>)>,
+    last_seen: Option<u64>,
+) -> Result<PointerRead, ReadPointerError> {
     let newest = answers
         .iter()
         .filter_map(|(_, pointer)| pointer.as_ref())

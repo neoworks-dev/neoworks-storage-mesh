@@ -5,12 +5,14 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::{StatusCode, Uri};
+use axum::body::Bytes;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::routing::get;
 use mesh_client::erasure::TOTAL_PIECES;
 use mesh_client::{
@@ -130,6 +132,31 @@ pub async fn start_slow_proxy(target: String, delay: Duration, gauge: Arc<Reques
         }
     };
     let app = Router::new().fallback(get(forward));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// The URL of a proxy in front of the node at `target` that forwards every
+/// request unchanged and writes the method and path of each, such as
+/// `POST /pointers`, to `log`.
+pub async fn start_counting_proxy(target: String, log: Arc<Mutex<Vec<String>>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let forward = move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+        let target = target.clone();
+        let log = log.clone();
+        async move {
+            log.lock().unwrap().push(format!("{method} {}", uri.path()));
+            let mut request = reqwest::Client::new().request(method, format!("{target}{uri}"));
+            if let Some(content_type) = headers.get(CONTENT_TYPE) {
+                request = request.header(CONTENT_TYPE, content_type);
+            }
+            let response = request.body(body).send().await.unwrap();
+            let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+            (status, response.bytes().await.unwrap())
+        }
+    };
+    let app = Router::new().fallback(forward);
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
 }

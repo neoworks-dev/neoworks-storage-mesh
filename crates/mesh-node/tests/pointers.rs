@@ -1,7 +1,10 @@
 //! Storing and fetching signed pointers on a node over HTTP.
 
 use mesh_core::pointer::{Pointer, SigningKey};
-use mesh_core::protocol::{LeaseResponse, PointerConflict, pointer_path};
+use mesh_core::protocol::{
+    BATCH_POINTER_ROUTE, BatchPointerRequest, BatchPointerResponse, LeaseResponse,
+    MAX_BATCH_POINTERS, PointerConflict, pointer_path,
+};
 use mesh_node::{NodeData, NodeSettings};
 use reqwest::StatusCode;
 use tempfile::TempDir;
@@ -80,6 +83,53 @@ async fn refuses_a_pointer_filed_under_another_owner() {
         get(&url, &other_owner).await.status(),
         StatusCode::NOT_FOUND
     );
+}
+
+/// Asks for the pointers of `owners` in one request.
+async fn get_many(url: &str, owners: Vec<String>) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{url}{BATCH_POINTER_ROUTE}"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&BatchPointerRequest { owners }).unwrap())
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn many_pointers_come_back_in_one_request_in_the_order_asked() {
+    let (_data, url) = start_node().await;
+    let held = pointer(1, b"index");
+    put(&url, &held.owner, &held).await;
+    let missing = SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes();
+
+    let answer = get_many(&url, vec![hex::encode(missing), hex::encode(held.owner)]).await;
+
+    assert_eq!(answer.status(), StatusCode::OK);
+    let answer: BatchPointerResponse =
+        serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    assert_eq!(answer.pointers, vec![None, Some(held)]);
+}
+
+#[tokio::test]
+async fn a_batch_with_one_malformed_owner_is_refused_whole() {
+    let (_data, url) = start_node().await;
+    let held = pointer(1, b"index");
+    put(&url, &held.owner, &held).await;
+
+    let answer = get_many(&url, vec![hex::encode(held.owner), "not an owner".into()]).await;
+
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_batch_over_the_limit_is_refused() {
+    let (_data, url) = start_node().await;
+    let owners = vec![hex::encode([1u8; 32]); MAX_BATCH_POINTERS + 1];
+
+    let answer = get_many(&url, owners).await;
+
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

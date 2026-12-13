@@ -18,8 +18,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use mesh_core::pointer::{Pointer, parse_owner};
 use mesh_core::protocol::{
-    BATCH_LEASE_ROUTE, BatchRenewRequest, BatchRenewResponse, CHALLENGE_ROUTE, ChallengeRequest,
-    ChallengeResponse, IDENTITY_ROUTE, LEASE_ROUTE, LeaseQuery, LeaseResponse, MAX_BATCH_PIECES,
+    BATCH_LEASE_ROUTE, BATCH_POINTER_ROUTE, BatchPointerRequest, BatchPointerResponse,
+    BatchRenewRequest, BatchRenewResponse, CHALLENGE_ROUTE, ChallengeRequest, ChallengeResponse,
+    IDENTITY_ROUTE, LEASE_ROUTE, LeaseQuery, LeaseResponse, MAX_BATCH_PIECES, MAX_BATCH_POINTERS,
     MAX_CHALLENGE_SEGMENTS, MAX_PIECE_BYTES, NodeIdentity, PIECE_ROUTE, POINTER_ROUTE,
     PointerConflict,
 };
@@ -116,6 +117,7 @@ pub fn router(
         .route(BATCH_LEASE_ROUTE, post(renew_leases))
         .route(CHALLENGE_ROUTE, post(answer_challenge))
         .route(POINTER_ROUTE, put(put_pointer).get(get_pointer))
+        .route(BATCH_POINTER_ROUTE, post(get_pointers))
         .route(IDENTITY_ROUTE, get(get_identity))
         .merge(tab_routes::routes())
         .merge(mailbox_routes::routes())
@@ -320,6 +322,33 @@ async fn get_pointer(State(node): State<Node>, Path(owner): Path<String>) -> Res
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             eprintln!("pointer {owner}: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `POST /pointers`: the newest pointer held for each owner in the body, in
+/// the order asked, with `null` for owners it holds none for.
+async fn get_pointers(
+    State(node): State<Node>,
+    Json(request): Json<BatchPointerRequest>,
+) -> Response {
+    if request.owners.len() > MAX_BATCH_POINTERS {
+        let reason = format!("a batch reads at most {MAX_BATCH_POINTERS} pointers");
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    let mut owners = Vec::with_capacity(request.owners.len());
+    for owner in &request.owners {
+        let Some(owner_key) = parse_owner(owner) else {
+            let reason = "an owner is 64 lowercase hex digits";
+            return (StatusCode::BAD_REQUEST, reason).into_response();
+        };
+        owners.push(owner_key);
+    }
+    match node.pointers.get_many(&owners, unix_now()).await {
+        Ok(pointers) => Json(BatchPointerResponse { pointers }).into_response(),
+        Err(error) => {
+            eprintln!("pointers: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

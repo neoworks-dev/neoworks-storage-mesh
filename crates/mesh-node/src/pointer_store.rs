@@ -99,6 +99,24 @@ impl PointerStore {
         Ok(held.map(|(pointer, _)| pointer))
     }
 
+    /// The pointer of each of `owners` held at `now`, in the order asked.
+    ///
+    /// The table is locked once for all of them, so a batch reads one
+    /// consistent state and does not queue behind a writer once per owner.
+    pub async fn get_many(
+        &self,
+        owners: &[[u8; 32]],
+        now: u64,
+    ) -> rusqlite::Result<Vec<Option<Pointer>>> {
+        let table = self.table.lock().await;
+        let mut pointers = Vec::with_capacity(owners.len());
+        for owner in owners {
+            let held = held_record(&table, owner, now)?;
+            pointers.push(held.map(|(pointer, _)| pointer));
+        }
+        Ok(pointers)
+    }
+
     /// Deletes every pointer whose lease ended at or before `now`, and returns
     /// how many there were.
     pub async fn remove_ended(&self, now: u64) -> rusqlite::Result<usize> {
@@ -184,6 +202,24 @@ mod tests {
             PointerPut::Refused { held_version: 2 }
         );
         assert_eq!(store.get(&second.owner, 0).await.unwrap(), Some(second));
+    }
+
+    #[tokio::test]
+    async fn many_pointers_come_back_in_the_order_asked() {
+        let (_directory, store) = store();
+        let held = pointer(1, b"held");
+        let ended = Pointer::sign(&SigningKey::from_bytes(&[2; 32]), 1, b"ended".to_vec()).unwrap();
+        let never_stored = [9; 32];
+        store.put(&held, 1_000, 0).await.unwrap();
+        store.put(&ended, 100, 0).await.unwrap();
+
+        let answers = store
+            .get_many(&[never_stored, held.owner, ended.owner, held.owner], 500)
+            .await
+            .unwrap();
+
+        // A pointer whose lease ended counts as gone, as for a single read.
+        assert_eq!(answers, vec![None, Some(held.clone()), None, Some(held)]);
     }
 
     #[tokio::test]

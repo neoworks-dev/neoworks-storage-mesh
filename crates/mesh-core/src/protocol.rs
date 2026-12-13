@@ -28,6 +28,8 @@
 //!   [`PointerConflict`].
 //! - `GET /pointers/{owner}` returns the newest [`Pointer`] the node holds,
 //!   or `404 Not Found`.
+//! - `POST /pointers` with a [`BatchPointerRequest`] returns what `GET` would
+//!   for each owner asked, in one [`BatchPointerResponse`].
 //!
 //! And three about itself:
 //!
@@ -46,7 +48,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::merkle::SegmentProof;
-#[cfg(doc)]
 use crate::pointer::Pointer;
 use crate::{NodeId, PieceId};
 
@@ -145,6 +146,33 @@ pub const POINTER_ROUTE: &str = "/pointers/{owner}";
 /// The path of the pointer of `owner`, e.g. `/pointers/3d4f…`.
 pub fn pointer_path(owner: &[u8; 32]) -> String {
     format!("/pointers/{}", hex::encode(owner))
+}
+
+/// The route that reads many pointers at once: `POST /pointers` with a
+/// [`BatchPointerRequest`] answers with a [`BatchPointerResponse`]. A device
+/// following hundreds of logs reads one pointer per log from each of the
+/// nodes that hold it, and this turns those reads into one request per node.
+pub const BATCH_POINTER_ROUTE: &str = "/pointers";
+
+/// The most owners one batch may name. A pointer is a few KB, so an answer
+/// stays near a megabyte; the largest a pointer can be (see
+/// [`MAX_TARGET_BYTES`](crate::pointer::MAX_TARGET_BYTES)) would still keep it
+/// to a few dozen. Clients split larger reads.
+pub const MAX_BATCH_POINTERS: usize = 256;
+
+/// The owners a batch read asks for.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchPointerRequest {
+    /// Owner public keys, each as the 64 lowercase hex digits of
+    /// `/pointers/{owner}`. A node refuses the whole batch when one is not.
+    pub owners: Vec<String>,
+}
+
+/// The answer to a batch read: for each owner, in the order asked, the
+/// newest pointer the node holds, or `None` when it holds none.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchPointerResponse {
+    pub pointers: Vec<Option<Pointer>>,
 }
 
 /// The route of a node's identity.
