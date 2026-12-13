@@ -7,8 +7,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_core::chunk_registry::{
-    CHUNK_ROUTE, CHUNKS_ROUTE, ChunkLocations, ChunkRegistration, MAX_CHUNKS_PER_REQUEST,
-    RegisterChunks, RegisterChunksResponse, chunk_id, chunk_keepers,
+    CHUNK_LOCATIONS_ROUTE, CHUNK_ROUTE, CHUNKS_ROUTE, ChunkLocations, ChunkRegistration,
+    LocateChunks, LocateChunksResponse, MAX_CHUNKS_PER_REQUEST, RegisterChunks,
+    RegisterChunksResponse, chunk_id, chunk_keepers,
 };
 
 use crate::chunk_book::Booked;
@@ -19,6 +20,7 @@ pub fn routes() -> Router<Coordinator> {
     Router::new()
         .route(CHUNKS_ROUTE, post(register))
         .route(CHUNK_ROUTE, get(locations))
+        .route(CHUNK_LOCATIONS_ROUTE, post(locations_of_many))
 }
 
 /// `POST /chunks`: keeps the chunks this coordinator is responsible for.
@@ -60,15 +62,48 @@ fn is_responsible(coordinator: &Coordinator, registration: &ChunkRegistration) -
 
 /// `GET /chunks/{id}`: where the chunk's pieces are now.
 async fn locations(State(coordinator): State<Coordinator>, Path(id): Path<String>) -> Response {
-    let mut chunk = [0u8; 32];
-    if hex::decode_to_slice(&id, &mut chunk).is_err() {
-        return (StatusCode::BAD_REQUEST, "a chunk id is 64 hex digits").into_response();
-    }
+    let Some(chunk) = parse_chunk_id(&id) else {
+        return not_a_chunk_id();
+    };
     match coordinator.chunks.pieces(&chunk).await {
         Ok(Some(pieces)) => Json(ChunkLocations { pieces }).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => internal_error(error),
     }
+}
+
+/// `POST /chunk-locations`: where the pieces of each chunk asked are now,
+/// `null` for those this coordinator doesn't keep.
+async fn locations_of_many(
+    State(coordinator): State<Coordinator>,
+    Json(request): Json<LocateChunks>,
+) -> Response {
+    if request.chunks.len() > MAX_CHUNKS_PER_REQUEST {
+        let reason = format!("at most {MAX_CHUNKS_PER_REQUEST} chunks per request");
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    let mut locations = Vec::with_capacity(request.chunks.len());
+    for id in &request.chunks {
+        let Some(chunk) = parse_chunk_id(id) else {
+            return not_a_chunk_id();
+        };
+        match coordinator.chunks.pieces(&chunk).await {
+            Ok(pieces) => locations.push(pieces.map(|pieces| ChunkLocations { pieces })),
+            Err(error) => return internal_error(error),
+        }
+    }
+    Json(LocateChunksResponse { locations }).into_response()
+}
+
+/// The chunk id written as 64 hex digits, if `text` is one.
+fn parse_chunk_id(text: &str) -> Option<[u8; 32]> {
+    let mut id = [0u8; 32];
+    hex::decode_to_slice(text, &mut id).ok()?;
+    Some(id)
+}
+
+fn not_a_chunk_id() -> Response {
+    (StatusCode::BAD_REQUEST, "a chunk id is 64 hex digits").into_response()
 }
 
 /// A database error: logged on the coordinator, answered without detail.

@@ -39,7 +39,7 @@ use crate::account::Account;
 use crate::batch_renew::{BatchRenewal, renew_pieces};
 use crate::change_notices::{ChangeNotice, send_notice};
 use crate::chunk_registration::{
-    RegisterError, registration_of, send_registrations, take_new_locations,
+    RegisterError, registration_of, send_registrations, take_all_new_locations,
 };
 use crate::collection::{Collection, CollectionError, CollectionKeys, Writer};
 use crate::commits::{FetchCommitError, PublishHeadError, ReadHeadError};
@@ -387,9 +387,8 @@ impl Index {
         // their hashes, so their moved pieces are only taken in here. Without
         // this, renewing would miss those pieces, and registering the old
         // nodes would undo the coordinator's repair.
-        for manifest in &mut commit_manifests {
-            take_moved_pieces(session, manifest).await?;
-        }
+        let mut commits: Vec<&mut Manifest> = commit_manifests.iter_mut().collect();
+        take_moved_pieces(session, &mut commits).await?;
         let manifests: Vec<&Manifest> = files
             .iter()
             .map(|file| &file.manifest)
@@ -490,9 +489,13 @@ impl Index {
     /// finds the pieces where they are now.
     pub async fn pull(&mut self, session: &Session<'_>) -> Result<(), IndexError> {
         self.collection.pull(&session.writer()).await?;
+        let mut files = self.files()?;
+        let mut manifests: Vec<&mut Manifest> =
+            files.iter_mut().map(|file| &mut file.manifest).collect();
+        let moved = take_moved_pieces(session, &mut manifests).await?;
         let mut changes = Vec::new();
-        for mut file in self.files()? {
-            if take_moved_pieces(session, &mut file.manifest).await? > 0 {
+        for (file, moved) in files.iter().zip(moved) {
+            if moved > 0 {
                 changes.push(set(
                     &file.name,
                     FIELD_MANIFEST,
@@ -585,16 +588,17 @@ async fn register_all<'m>(
     Ok(())
 }
 
-/// Moves the pieces of `manifest` that the session's coordinators, if it
-/// has any, moved in repair, and returns how many moved.
+/// Moves the pieces of `manifests` that the session's coordinators, if it
+/// has any, moved in repair, and returns how many moved in each manifest.
+/// All the manifests' chunks are asked about together.
 async fn take_moved_pieces(
     session: &Session<'_>,
-    manifest: &mut Manifest,
-) -> Result<usize, RegisterError> {
+    manifests: &mut [&mut Manifest],
+) -> Result<Vec<usize>, RegisterError> {
     let Some(coordinators) = session.coordinators else {
-        return Ok(0);
+        return Ok(vec![0; manifests.len()]);
     };
-    take_new_locations(session.client, coordinators, manifest).await
+    take_all_new_locations(session.client, coordinators, manifests).await
 }
 
 /// A manifest as an entry's field.

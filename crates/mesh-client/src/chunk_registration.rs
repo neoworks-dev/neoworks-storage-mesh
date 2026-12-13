@@ -10,11 +10,12 @@
 //! derived from the chunk's key, so only the owner can change a chunk's
 //! registration later, such as to extend it after a renewal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mesh_core::chunk_registry::{
-    CHUNKS_ROUTE, ChunkLocations, ChunkRegistration, MAX_CHUNKS_PER_REQUEST, RegisterChunks,
-    RegisterChunksResponse, RegisteredPiece, chunk_id, chunk_keepers, chunk_path,
+    CHUNK_LOCATIONS_ROUTE, CHUNKS_ROUTE, ChunkLocations, ChunkRegistration, LocateChunks,
+    LocateChunksResponse, MAX_CHUNKS_PER_REQUEST, RegisterChunks, RegisterChunksResponse,
+    RegisteredPiece, chunk_id, chunk_keepers, chunk_path,
 };
 use mesh_core::node_list::CoordinatorList;
 use reqwest::StatusCode;
@@ -166,48 +167,111 @@ async fn send_to(
 /// Asks both keepers of each chunk of `manifest` on `coordinators` where it
 /// is now, moves the pieces repair moved, and returns how many moved.
 ///
-/// Only pieces whose id matches are moved: a coordinator can tell the client
-/// where to look, but never swap a piece for another. When both keepers
-/// moved a piece, the first keeper's word counts, since it is the one that
-/// repairs while it is up. A keeper that can't be reached is skipped while
-/// the other answers.
+/// This is [`take_all_new_locations`] for one manifest.
 pub async fn take_new_locations(
     client: &NodeClient,
     coordinators: &CoordinatorList,
     manifest: &mut Manifest,
 ) -> Result<usize, RegisterError> {
-    let mut moved = 0;
-    for chunk in &mut manifest.chunks {
-        let id = chunk_id(chunk.pieces.iter().map(|piece| &piece.id));
-        let reports = ask_keepers(client, coordinators, &id).await?;
-        moved += take_moves(chunk, &reports);
-    }
-    Ok(moved)
+    let moved = take_all_new_locations(client, coordinators, &mut [manifest]).await?;
+    Ok(moved.iter().sum())
 }
 
-/// What the keepers of the chunk `id` that keep it say about it, the first
-/// keeper first. An error only when no keeper answered at all.
+/// Asks both keepers of each chunk of `manifests` on `coordinators` where it
+/// is now, moves the pieces repair moved, and returns how many moved in each
+/// manifest, in order.
+///
+/// Each coordinator is asked about all the chunks it keeps in as few requests
+/// as the cap per request allows, rather than one request per chunk. A chunk
+/// that several manifests share is asked once.
+///
+/// Only pieces whose id matches are moved: a coordinator can tell the client
+/// where to look, but never swap a piece for another. When both keepers
+/// moved a piece, the first keeper's word counts, since it is the one that
+/// repairs while it is up. A keeper that can't be reached is skipped while
+/// the other answers.
+pub async fn take_all_new_locations(
+    client: &NodeClient,
+    coordinators: &CoordinatorList,
+    manifests: &mut [&mut Manifest],
+) -> Result<Vec<usize>, RegisterError> {
+    // Moving a piece changes its node, never its id, so these stay the ids of
+    // the chunks while the pieces are moved below.
+    let chunk_ids: Vec<[u8; 32]> = manifests
+        .iter()
+        .flat_map(|manifest| &manifest.chunks)
+        .map(|chunk| chunk_id(chunk.pieces.iter().map(|piece| &piece.id)))
+        .collect();
+    let reports = ask_keepers(client, coordinators, &chunk_ids).await?;
+    let mut position = 0;
+    let mut moved_per_manifest = Vec::with_capacity(manifests.len());
+    for manifest in manifests.iter_mut() {
+        let mut moved = 0;
+        for chunk in &mut manifest.chunks {
+            // `chunk_ids` has one id per chunk in this order, and `ask_keepers`
+            // answers for every id it is given, so neither lookup can miss.
+            moved += take_moves(chunk, &reports[&chunk_ids[position]]);
+            position += 1;
+        }
+        moved_per_manifest.push(moved);
+    }
+    Ok(moved_per_manifest)
+}
+
+/// What the keepers of each of `chunk_ids` that keep it say about it, the
+/// first keeper first. An error only when some chunk has keepers and none of
+/// them answered.
 async fn ask_keepers(
     client: &NodeClient,
     coordinators: &CoordinatorList,
-    id: &[u8; 32],
-) -> Result<Vec<ChunkLocations>, RegisterError> {
-    let mut reports = Vec::new();
-    let mut answered = false;
+    chunk_ids: &[[u8; 32]],
+) -> Result<BTreeMap<[u8; 32], Vec<ChunkLocations>>, RegisterError> {
+    let distinct_ids: BTreeSet<[u8; 32]> = chunk_ids.iter().copied().collect();
+    // The ids each coordinator is asked about.
+    let mut asked_at: BTreeMap<&str, Vec<[u8; 32]>> = BTreeMap::new();
+    for id in &distinct_ids {
+        for keeper in chunk_keepers(id, coordinators) {
+            asked_at.entry(&keeper.url).or_default().push(*id);
+        }
+    }
+    let mut said: BTreeMap<(&str, [u8; 32]), ChunkLocations> = BTreeMap::new();
+    let mut answered: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut last_error = None;
-    for keeper in chunk_keepers(id, coordinators) {
-        match locations_at(client, &keeper.url, id).await {
+    for (url, ids) in asked_at {
+        match locations_of_many_at(client, url, &ids).await {
             Ok(locations) => {
-                answered = true;
-                reports.extend(locations);
+                answered.extend(&ids);
+                said.extend(known_locations(url, &ids, locations));
             }
             Err(error) => last_error = Some(error),
         }
     }
-    match last_error {
-        Some(error) if !answered => Err(error),
-        _ => Ok(reports),
+    if let Some(error) = last_error {
+        if distinct_ids.iter().any(|id| !answered.contains(id)) {
+            return Err(error);
+        }
     }
+    let mut reports = BTreeMap::new();
+    for id in distinct_ids {
+        let in_keeper_order = chunk_keepers(&id, coordinators)
+            .into_iter()
+            .filter_map(|keeper| said.remove(&(keeper.url.as_str(), id)))
+            .collect();
+        reports.insert(id, in_keeper_order);
+    }
+    Ok(reports)
+}
+
+/// The chunks among `ids` that the coordinator at `url` keeps, with where it
+/// says they are; `locations` has its answer for each of `ids`, in order.
+fn known_locations<'url>(
+    url: &'url str,
+    ids: &[[u8; 32]],
+    locations: Vec<Option<ChunkLocations>>,
+) -> impl Iterator<Item = ((&'url str, [u8; 32]), ChunkLocations)> {
+    ids.iter()
+        .zip(locations)
+        .filter_map(move |(id, locations)| Some(((url, *id), locations?)))
 }
 
 /// Moves each piece of `chunk` to where the first of `reports` that moved
@@ -245,4 +309,41 @@ pub async fn locations_at(
     let locations = serde_json::from_slice(&response.bytes().await?)
         .map_err(|_| RegisterError::UnexpectedAnswer)?;
     Ok(Some(locations))
+}
+
+/// Where the coordinator at `url` says the pieces of each of `ids` are, in
+/// order, `None` for those it doesn't keep. Asks in as many requests as the
+/// cap per request takes.
+pub async fn locations_of_many_at(
+    client: &NodeClient,
+    url: &str,
+    ids: &[[u8; 32]],
+) -> Result<Vec<Option<ChunkLocations>>, RegisterError> {
+    let url = format!("{}{CHUNK_LOCATIONS_ROUTE}", url.trim_end_matches('/'));
+    let mut locations = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(MAX_CHUNKS_PER_REQUEST) {
+        let request = LocateChunks {
+            chunks: batch.iter().map(hex::encode).collect(),
+        };
+        // Strings always serialize.
+        let body = serde_json::to_vec(&request).expect("a lookup serializes");
+        let response = client
+            .http()
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(RegisterError::Refused(response.status()));
+        }
+        let answer: LocateChunksResponse = serde_json::from_slice(&response.bytes().await?)
+            .map_err(|_| RegisterError::UnexpectedAnswer)?;
+        // A coordinator answering for fewer chunks than asked keeps none of
+        // the rest.
+        let mut answered = answer.locations;
+        answered.resize_with(batch.len(), || None);
+        locations.extend(answered);
+    }
+    Ok(locations)
 }

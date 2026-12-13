@@ -25,6 +25,10 @@
 //!   and answers with a [`RegisterChunksResponse`].
 //! - `GET /chunks/{id}` returns the chunk's [`ChunkLocations`], where repair
 //!   may have moved pieces since, or `404 Not Found`.
+//! - `POST /chunk-locations` with a [`LocateChunks`] returns the same for many
+//!   chunks at once, as a [`LocateChunksResponse`]. Pulling an account's
+//!   index asks about every chunk of every file, which would take a request
+//!   each otherwise.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,8 +40,10 @@ use crate::{NodeId, PieceId};
 pub const CHUNKS_ROUTE: &str = "/chunks";
 /// The route of one chunk's locations, in the router syntax of `axum`.
 pub const CHUNK_ROUTE: &str = "/chunks/{id}";
-/// The most chunks one request may register, which keeps a request below a
-/// few megabytes.
+/// The route the locations of many chunks are asked at.
+pub const CHUNK_LOCATIONS_ROUTE: &str = "/chunk-locations";
+/// The most chunks one request may register or ask the locations of, which
+/// keeps a request below a few megabytes.
 pub const MAX_CHUNKS_PER_REQUEST: usize = 1000;
 
 /// The path of the locations of the chunk `id`.
@@ -136,6 +142,21 @@ pub struct RegisterChunksResponse {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkLocations {
     pub pieces: Vec<RegisteredPiece>,
+}
+
+/// The chunks whose locations are asked.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LocateChunks {
+    /// Chunk ids ([`chunk_id`]) as 64 hex digits each, as in
+    /// [`chunk_path`].
+    pub chunks: Vec<String>,
+}
+
+/// For each chunk asked, in order, where its pieces are now, or `None` when
+/// the coordinator doesn't keep it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LocateChunksResponse {
+    pub locations: Vec<Option<ChunkLocations>>,
 }
 
 #[cfg(test)]

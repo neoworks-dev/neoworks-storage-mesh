@@ -2,16 +2,19 @@
 //! off: at once when a chunk has no spare piece left, not before the delay
 //! while it has one, paying nodes that require tokens, and only for the
 //! chunks it is a keeper of; the second keeper of a chunk repairing while
-//! the first is offline; and an account's index registering its files and
-//! commits and taking in where the coordinator moved them.
+//! the first is offline; an account's index registering its files and
+//! commits and taking in where the coordinator moved them; and asking where
+//! many chunks are in one request per keeper.
 
 mod test_nodes;
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_client::account::Account;
 use mesh_client::chunk_registration::{
-    locations_at, register, registration_of, take_new_locations,
+    locations_at, register, registration_of, send_registrations, take_all_new_locations,
+    take_new_locations,
 };
 use mesh_client::commits::read_head;
 use mesh_client::index::{Index, Session};
@@ -21,8 +24,9 @@ use mesh_client::tokens::get_tokens;
 use mesh_client::{Manifest, NodeClient, NodeList, upload};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::chunk_registry::{
-    CHUNKS_ROUTE, ChunkRegistration, RegisterChunks, RegisterChunksResponse, RegisteredPiece,
-    chunk_id, chunk_keepers, chunk_path,
+    CHUNK_LOCATIONS_ROUTE, CHUNKS_ROUTE, ChunkRegistration, LocateChunks, LocateChunksResponse,
+    MAX_CHUNKS_PER_REQUEST, RegisterChunks, RegisterChunksResponse, RegisteredPiece, chunk_id,
+    chunk_keepers, chunk_path,
 };
 use mesh_core::layout::Layout;
 use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
@@ -31,7 +35,10 @@ use mesh_core::tokens::TokenKind;
 use mesh_core::{NodeId, PieceId};
 use mesh_node::{NodeSettings, Registration};
 use tempfile::TempDir;
-use test_nodes::{TestNode, download_bytes, node_list, random_file, start_nodes, store_on, urls};
+use test_nodes::{
+    TestNode, download_bytes, node_list, random_file, start_counting_proxy, start_nodes, store_on,
+    urls,
+};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -97,6 +104,15 @@ async fn start_coordinators(
     count: usize,
     repair_delay: Duration,
 ) -> (Vec<TempDir>, CoordinatorList, Vec<JoinHandle<()>>) {
+    start_coordinators_with(count, |all| fast_settings(repair_delay, Some(all))).await
+}
+
+/// `count` coordinators like [`start_coordinators`], each with the settings
+/// `settings_for` makes from the list of all of them.
+async fn start_coordinators_with(
+    count: usize,
+    settings_for: impl Fn(CoordinatorList) -> CoordinatorSettings,
+) -> (Vec<TempDir>, CoordinatorList, Vec<JoinHandle<()>>) {
     let mut directories = Vec::new();
     let mut started = Vec::new();
     let mut listed = Vec::new();
@@ -117,7 +133,7 @@ async fn start_coordinators(
     };
     let mut tasks = Vec::new();
     for (data, listener) in started {
-        let settings = fast_settings(repair_delay, Some(all.clone()));
+        let settings = settings_for(all.clone());
         tasks.push(tokio::spawn(async move {
             let _ = mesh_coordinator::serve(listener, data, settings).await;
         }));
@@ -742,4 +758,262 @@ fn nodes_of(manifest: &Manifest) -> Vec<NodeId> {
         .flat_map(|chunk| &chunk.pieces)
         .map(|piece| piece.node)
         .collect()
+}
+
+/// Settings of a coordinator that shares the chunks among `all` and
+/// otherwise runs as by default, which looks over registered chunks only
+/// every five minutes, so a test sees only the locations it registered.
+fn quiet_settings(all: CoordinatorList) -> CoordinatorSettings {
+    CoordinatorSettings {
+        coordinators: Some(all),
+        ..CoordinatorSettings::default()
+    }
+}
+
+/// `list` with each coordinator's URL replaced by that of a proxy logging
+/// its requests, and the logs in the list's order.
+async fn through_counting_proxies(
+    list: &CoordinatorList,
+) -> (CoordinatorList, Vec<Arc<Mutex<Vec<String>>>>) {
+    let mut proxied = list.clone();
+    let mut logs = Vec::new();
+    for coordinator in &mut proxied.coordinators {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        coordinator.url = start_counting_proxy(coordinator.url.clone(), log.clone()).await;
+        logs.push(log);
+    }
+    (proxied, logs)
+}
+
+/// The registrations of the chunks of `manifest`, with the first piece of
+/// each said to be on `node`, as after repair moved it.
+fn registrations_with_first_piece_on(manifest: &Manifest, node: NodeId) -> Vec<ChunkRegistration> {
+    manifest
+        .chunks
+        .iter()
+        .map(|chunk| {
+            let mut registration = registration_of(chunk, now() + 3_600);
+            registration.pieces[0].node = node;
+            registration
+        })
+        .collect()
+}
+
+/// Registers `registrations` at the one coordinator at `coordinator`, which
+/// must keep them all.
+async fn post_registrations(coordinator: &str, registrations: Vec<ChunkRegistration>) {
+    let request = RegisterChunks {
+        chunks: registrations,
+    };
+    let response = reqwest::Client::new()
+        .post(format!("{coordinator}{CHUNKS_ROUTE}"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&request).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let answer: RegisterChunksResponse =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert!(answer.accepted.iter().all(|&accepted| accepted));
+}
+
+/// Nodes and `count` files stored on them, each small enough for one chunk.
+async fn store_small_files(count: u64) -> (Vec<TestNode>, Vec<Manifest>) {
+    let nodes = start_nodes(NodeSettings::default()).await;
+    let list = node_list(&nodes);
+    let mut manifests = Vec::new();
+    for seed in 0..count {
+        let file = random_file(200_000, 40 + seed);
+        manifests.push(store_on(&list, &file, LEASE).await.unwrap());
+    }
+    (nodes, manifests)
+}
+
+/// Asks the coordinator at `coordinator` for the locations of `chunks`.
+async fn ask_locations(coordinator: &str, chunks: Vec<String>) -> reqwest::Response {
+    let request = LocateChunks { chunks };
+    reqwest::Client::new()
+        .post(format!("{coordinator}{CHUNK_LOCATIONS_ROUTE}"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&request).unwrap())
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn many_chunks_are_asked_in_one_request_per_keeper() {
+    let (_directories, all, _tasks) = start_coordinators_with(2, quiet_settings).await;
+    let (_nodes, mut manifests) = store_small_files(3).await;
+    let elsewhere = NodeId::of(&[9; 32]);
+    // Repair moved the first piece of the first and the last file's chunk.
+    let mut registrations = registrations_with_first_piece_on(&manifests[0], elsewhere);
+    registrations.push(registration_of(&manifests[1].chunks[0], now() + 3_600));
+    registrations.extend(registrations_with_first_piece_on(&manifests[2], elsewhere));
+    let client = NodeClient::new().unwrap();
+    send_registrations(&client, &all, registrations)
+        .await
+        .unwrap();
+    // A fourth file that shares the first one's chunk.
+    let mut shared = manifests[0].clone();
+    let (proxied, logs) = through_counting_proxies(&all).await;
+
+    let mut asked: Vec<&mut Manifest> = manifests.iter_mut().chain([&mut shared]).collect();
+    let moved = take_all_new_locations(&client, &proxied, &mut asked)
+        .await
+        .unwrap();
+
+    assert_eq!(moved, [1, 0, 1, 1]);
+    assert_eq!(manifests[0].chunks[0].pieces[0].node, elsewhere);
+    assert_ne!(manifests[1].chunks[0].pieces[0].node, elsewhere);
+    assert_eq!(manifests[2].chunks[0].pieces[0].node, elsewhere);
+    // Both keepers keep every chunk, and each was asked once.
+    for log in logs {
+        assert_eq!(*log.lock().unwrap(), ["POST /chunk-locations"]);
+    }
+}
+
+#[tokio::test]
+async fn the_first_keepers_word_counts_for_every_chunk_of_a_batch() {
+    let (_directories, all, _tasks) = start_coordinators_with(2, quiet_settings).await;
+    // Six chunks, so that the keepers are in a different order for some.
+    let (_nodes, mut manifests) = store_small_files(6).await;
+    let first_says = NodeId::of(&[1; 32]);
+    let second_says = NodeId::of(&[2; 32]);
+    for manifest in &manifests {
+        let id = chunk_id(manifest.chunks[0].pieces.iter().map(|piece| &piece.id));
+        let keepers = chunk_keepers(&id, &all);
+        for (keeper, node) in keepers.into_iter().zip([first_says, second_says]) {
+            let registrations = registrations_with_first_piece_on(manifest, node);
+            post_registrations(&keeper.url, registrations).await;
+        }
+    }
+    let client = NodeClient::new().unwrap();
+
+    let mut asked: Vec<&mut Manifest> = manifests.iter_mut().collect();
+    let moved = take_all_new_locations(&client, &all, &mut asked)
+        .await
+        .unwrap();
+
+    assert_eq!(moved, [1; 6]);
+    for manifest in &manifests {
+        assert_eq!(manifest.chunks[0].pieces[0].node, first_says);
+    }
+}
+
+#[tokio::test]
+async fn looking_up_many_chunks_needs_only_one_keeper_to_answer() {
+    let (_directories, all, tasks) = start_coordinators_with(2, quiet_settings).await;
+    let (_nodes, mut manifests) = store_small_files(2).await;
+    let registrations = manifests
+        .iter()
+        .map(|manifest| registration_of(&manifest.chunks[0], now() + 3_600))
+        .collect();
+    send_registrations(&NodeClient::new().unwrap(), &all, registrations)
+        .await
+        .unwrap();
+    let mut asked: Vec<&mut Manifest> = manifests.iter_mut().collect();
+
+    // A new client for each lookup, so no connection to a keeper that has
+    // been stopped is kept alive.
+    tasks[0].abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let moved = take_all_new_locations(&NodeClient::new().unwrap(), &all, &mut asked)
+        .await
+        .unwrap();
+    assert_eq!(moved, [0, 0]);
+
+    tasks[1].abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let lookup = take_all_new_locations(&NodeClient::new().unwrap(), &all, &mut asked).await;
+    assert!(lookup.is_err());
+}
+
+#[tokio::test]
+async fn the_lookup_route_answers_in_order_and_refuses_bad_requests() {
+    let hour = Duration::from_secs(60 * 60);
+    let (_data, coordinator, _) = start_coordinator(hour, &[]).await;
+    // Registering checks no nodes, so made-up pieces do.
+    let registration = ChunkRegistration {
+        secret: [1; 32],
+        layout: Layout::new(2, 1).unwrap(),
+        regions: 1,
+        sealed_len: 100,
+        expires_at: now() + 3_600,
+        pieces: (0..3u8)
+            .map(|position| RegisteredPiece {
+                id: PieceId::of(&[position]),
+                node: NodeId::of(&[position; 32]),
+            })
+            .collect(),
+    };
+    post_registrations(&coordinator, vec![registration.clone()]).await;
+    let kept = hex::encode(chunk_id(registration.pieces.iter().map(|piece| &piece.id)));
+    let unknown = hex::encode([0u8; 32]);
+
+    let response = ask_locations(&coordinator, vec![unknown.clone(), kept.clone()]).await;
+    assert!(response.status().is_success());
+    let answer: LocateChunksResponse =
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(answer.locations.len(), 2);
+    assert!(answer.locations[0].is_none());
+    let found = answer.locations[1].as_ref().unwrap();
+    assert_eq!(found.pieces, registration.pieces);
+
+    let too_many = vec![kept; MAX_CHUNKS_PER_REQUEST + 1];
+    let response = ask_locations(&coordinator, too_many).await;
+    assert_eq!(response.status(), 400);
+    let response = ask_locations(&coordinator, vec![unknown, "not hex".into()]).await;
+    assert_eq!(response.status(), 400);
+}
+
+#[tokio::test]
+async fn pulling_the_index_asks_each_coordinator_once_and_takes_in_the_moved_file() {
+    let hour = Duration::from_secs(60 * 60);
+    let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
+    let (_nodes, list) =
+        start_registered_nodes(&coordinator, &coordinators, 6, NodeSettings::default()).await;
+    let client = NodeClient::new().unwrap();
+    let account = Account::generate();
+    let mut laptop = Index::default();
+    let laptop_session = session(&client, &list, &account, Some(&coordinators));
+    for (seed, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
+        let file = random_file(200_000, 50 + seed as u64);
+        store_in_index(&mut laptop, &laptop_session, name, &file).await;
+    }
+    // Repair moved the first piece of the middle file's chunk to the node of
+    // its second piece. That node is up, so the running coordinator has
+    // nothing to repair and keeps what was registered.
+    let middle = laptop.file("b.txt").unwrap().unwrap().manifest;
+    let elsewhere = middle.chunks[0].pieces[1].node;
+    let registrations = registrations_with_first_piece_on(&middle, elsewhere);
+    send_registrations(&client, &coordinators, registrations)
+        .await
+        .unwrap();
+    let (proxied, logs) = through_counting_proxies(&coordinators).await;
+
+    let mut phone = Index::default();
+    phone
+        .pull(&session(&client, &list, &account, Some(&proxied)))
+        .await
+        .unwrap();
+
+    // One request for the three files' chunks. Saving the moved file then
+    // registers the new commit, which is no lookup.
+    let lookups: Vec<String> = logs[0]
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| !request.starts_with("POST /chunks"))
+        .cloned()
+        .collect();
+    assert_eq!(lookups, ["POST /chunk-locations"]);
+    for name in ["a.txt", "c.txt"] {
+        let on_laptop = laptop.file(name).unwrap().unwrap().manifest;
+        let on_phone = phone.file(name).unwrap().unwrap().manifest;
+        assert_eq!(nodes_of(&on_phone), nodes_of(&on_laptop));
+    }
+    let on_phone = phone.file("b.txt").unwrap().unwrap().manifest;
+    assert_eq!(on_phone.chunks[0].pieces[0].node, elsewhere);
+    assert_eq!(nodes_of(&on_phone)[1..], nodes_of(&middle)[1..]);
 }
