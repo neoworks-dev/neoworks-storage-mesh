@@ -267,9 +267,18 @@ pub async fn take_tokens(
     kind: TokenKind,
     arguments: &AccountArguments,
 ) -> anyhow::Result<()> {
+    // Loading the node list first takes in the newest changes to the
+    // coordinator list, so an announcement made since the last run is known
+    // before any tokens are taken.
+    let list = load_node_list(client, &arguments.nodes).await?;
     let Some((coordinator, coordinators)) = coordinator_of(&arguments.nodes)? else {
         anyhow::bail!("tokens come from a coordinator: give --coordinator with --coordinators");
     };
+    if let Some(warning) =
+        leaving_report::take_tokens_warning(&coordinators, coordinator, kind, unix_now())
+    {
+        eprintln!("{warning}");
+    }
     let password = read_password()?;
     let auth_key = mesh_client::sign_in::auth_key(client, coordinator, email, &password).await?;
     let tokens = get_tokens(
@@ -283,7 +292,6 @@ pub async fn take_tokens(
     )
     .await?;
     let account = read_account(&arguments.account)?;
-    let list = load_node_list(client, &arguments.nodes).await?;
     let session = Session {
         client,
         list: &list,

@@ -49,7 +49,9 @@ pub struct CoordinatorSettings {
     /// All coordinators, when there are several: this one keeps only the
     /// chunks it is one of the two keepers of among them
     /// (`mesh_core::chunk_registry::chunk_keepers`), and repairs those it is
-    /// the second keeper of only while the first is unreachable. `None` keeps
+    /// the second keeper of only while the first is unreachable; a coordinator
+    /// that announced it leaves keeps the chunks it kept before, as the last
+    /// to repair them, though clients register no new ones there. `None` keeps
     /// and repairs every chunk, as the only coordinator does.
     pub coordinators: Option<CoordinatorList>,
     /// How often every node is challenged for the coordinator's audit piece.

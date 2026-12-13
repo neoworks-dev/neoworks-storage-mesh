@@ -37,7 +37,7 @@ use mesh_client::erasure::{cut, rebuild};
 use mesh_client::placement::{Spread, choose};
 use mesh_client::tabs::new_tab_name;
 use mesh_client::{NodeClient, NodeInfo, NodeList, NodeRequestError};
-use mesh_core::chunk_registry::{ChunkLocations, RegisteredPiece, chunk_keepers};
+use mesh_core::chunk_registry::{ChunkLocations, RegisteredPiece, chunk_holders};
 use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
 use mesh_core::tabs::storage_cost;
 use mesh_core::tokens::{MICROTOKENS_PER_TOKEN, MONTH_SECONDS, month_of};
@@ -162,19 +162,24 @@ impl Repairer {
     }
 
     /// Which keeper of the chunk `id` this coordinator is.
+    ///
+    /// A coordinator that announced it leaves counts as a second keeper of
+    /// the chunks it was a keeper of: they were registered with it before the
+    /// announcement, and stay repairable by it until their owners renew them
+    /// with the new keepers. It repairs only while the first keeper is out.
     fn keeping(&self, id: &[u8; 32]) -> Keeping<'_> {
         let Some(coordinators) = &self.coordinators else {
             return Keeping::Alone;
         };
-        let keepers = chunk_keepers(id, coordinators);
-        let own_rank = keepers.iter().position(|keeper| keeper.key == self.own_key);
+        let holders = chunk_holders(id, coordinators);
+        let own_rank = holders.iter().position(|holder| holder.key == self.own_key);
         match own_rank {
             None => Keeping::Not,
-            Some(0) => match keepers.get(1) {
+            Some(0) => match holders.get(1) {
                 Some(other) => Keeping::First { other },
                 None => Keeping::Alone,
             },
-            Some(_) => Keeping::Second { other: keepers[0] },
+            Some(_) => Keeping::Second { other: holders[0] },
         }
     }
 

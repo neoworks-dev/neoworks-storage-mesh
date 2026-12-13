@@ -122,7 +122,10 @@ A coordinator that is going to leave says so first: a version of the list
 gives it a `"leaving_at"`, in Unix seconds, and a later version drops it. A
 balance of paid tokens lives at the coordinator that sold them, so every
 `mesh` command with `--coordinator` warns while a coordinator on the list is
-leaving. `mesh rescue-tokens` takes the balance out into the wallet, in the
+leaving, and `take-tokens` warns when it takes from one. Chunks are no longer
+registered with it, since it could not keep them; chunks registered there
+earlier are still found there until it is removed, and move to the two
+coordinators that stay when their files are renewed. `mesh rescue-tokens` takes the balance out into the wallet, in the
 last two weeks before the date; run it once a day until then, and nothing is
 attempted after the date. The password is read from standard input:
 

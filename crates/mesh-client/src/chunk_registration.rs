@@ -4,7 +4,10 @@
 //!
 //! Each chunk is kept by two coordinators on the coordinator list, and the
 //! list says where each is reached, so every registration and lookup goes
-//! to both keepers of that chunk; either may be offline.
+//! to both keepers of that chunk; either may be offline. A coordinator that
+//! announced it leaves is left out of new registrations, and still asked
+//! where a chunk is while it is listed, since it may hold chunks registered
+//! earlier.
 //!
 //! A registration names piece ids and nodes, never keys. It carries a secret
 //! derived from the chunk's key, so only the owner can change a chunk's
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 
 use mesh_core::chunk_registry::{
     CHUNKS_ROUTE, ChunkLocations, ChunkRegistration, MAX_CHUNKS_PER_REQUEST, RegisterChunks,
-    RegisterChunksResponse, RegisteredPiece, chunk_id, chunk_keepers, chunk_path,
+    RegisterChunksResponse, RegisteredPiece, chunk_holders, chunk_id, chunk_keepers, chunk_path,
 };
 use mesh_core::node_list::CoordinatorList;
 use reqwest::StatusCode;
@@ -179,15 +182,18 @@ pub async fn take_new_locations(
     let mut moved = 0;
     for chunk in &mut manifest.chunks {
         let id = chunk_id(chunk.pieces.iter().map(|piece| &piece.id));
-        let reports = ask_keepers(client, coordinators, &id).await?;
+        let reports = ask_holders(client, coordinators, &id).await?;
         moved += take_moves(chunk, &reports);
     }
     Ok(moved)
 }
 
-/// What the keepers of the chunk `id` that keep it say about it, the first
-/// keeper first. An error only when no keeper answered at all.
-async fn ask_keepers(
+/// What the holders of the chunk `id` that keep it say about it, the first
+/// keeper first. An error only when no holder answered at all.
+///
+/// A leaving coordinator is asked too, since the chunk may have been
+/// registered there before it announced that it leaves.
+async fn ask_holders(
     client: &NodeClient,
     coordinators: &CoordinatorList,
     id: &[u8; 32],
@@ -195,8 +201,8 @@ async fn ask_keepers(
     let mut reports = Vec::new();
     let mut answered = false;
     let mut last_error = None;
-    for keeper in chunk_keepers(id, coordinators) {
-        match locations_at(client, &keeper.url, id).await {
+    for holder in chunk_holders(id, coordinators) {
+        match locations_at(client, &holder.url, id).await {
             Ok(locations) => {
                 answered = true;
                 reports.extend(locations);

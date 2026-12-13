@@ -18,8 +18,8 @@
 //! still repaired while either is offline. The first repairs it; the second
 //! only once the first has been unreachable for the repair delay, so the two
 //! don't rebuild the same pieces twice. Clients send each chunk's
-//! registration to, and ask its locations at, both keepers' URLs on the
-//! coordinator list.
+//! registration to both keepers' URLs on the coordinator list, and ask its
+//! locations at them and at a leaving coordinator that held it ([`chunk_holders`]).
 //!
 //! - `POST /chunks` with a [`RegisterChunks`] registers or updates chunks
 //!   and answers with a [`RegisterChunksResponse`].
@@ -72,11 +72,55 @@ pub const KEEPERS_PER_CHUNK: usize = 2;
 /// Only keys are scored, so a coordinator moving to another URL keeps its
 /// chunks. A key listed twice counts once, so a chunk always has two
 /// different keepers when the list has two different keys.
+///
+/// A coordinator that announced it leaves is left out: the chunk would lose
+/// that keeper when the coordinator is removed, and repair relies on two. This
+/// is where new registrations go and who repairs them. A chunk registered
+/// before the announcement is still found at the leaving coordinator through
+/// [`chunk_holders`]. When every coordinator is leaving there is no keeper, as
+/// there is none on an empty list.
 pub fn chunk_keepers<'list>(
     id: &[u8; 32],
     coordinators: &'list CoordinatorList,
 ) -> Vec<&'list ListedCoordinator> {
-    let mut ranked: Vec<&ListedCoordinator> = coordinators.coordinators.iter().collect();
+    let staying = coordinators
+        .coordinators
+        .iter()
+        .filter(|coordinator| coordinator.leaving_at.is_none());
+    top_scoring(id, staying)
+}
+
+/// The coordinators on `coordinators` that may hold the chunk `id`: its
+/// [`chunk_keepers`], then each coordinator that is leaving and would have
+/// been one of its keepers had it not announced that. Chunks registered
+/// before the announcement sit there until their owner renews them, which
+/// registers them with the keepers.
+///
+/// Every coordinator that kept the chunk before the announcement is among
+/// them: a keeper that stays only moves up the ranking when another leaves,
+/// and a keeper that leaves is added. So readers that ask all of them find
+/// every chunk while the leaving coordinator is listed, and the leaving
+/// coordinator keeps repairing as the last of them, after the keepers.
+pub fn chunk_holders<'list>(
+    id: &[u8; 32],
+    coordinators: &'list CoordinatorList,
+) -> Vec<&'list ListedCoordinator> {
+    let mut holders = chunk_keepers(id, coordinators);
+    for earlier_keeper in top_scoring(id, coordinators.coordinators.iter()) {
+        if earlier_keeper.leaving_at.is_some() {
+            holders.push(earlier_keeper);
+        }
+    }
+    holders
+}
+
+/// The [`KEEPERS_PER_CHUNK`] of `candidates` whose keys score highest with
+/// the chunk `id`, the highest first, each key once.
+fn top_scoring<'list>(
+    id: &[u8; 32],
+    candidates: impl Iterator<Item = &'list ListedCoordinator>,
+) -> Vec<&'list ListedCoordinator> {
+    let mut ranked: Vec<&ListedCoordinator> = candidates.collect();
     ranked.sort_by_key(|coordinator| std::cmp::Reverse(keeper_score(id, coordinator)));
     ranked.dedup_by_key(|coordinator| coordinator.key);
     ranked.truncate(KEEPERS_PER_CHUNK);
@@ -230,6 +274,72 @@ mod tests {
         }
         assert_eq!(keepers(&ids()[0], &list_of(1)).len(), 1);
         assert!(keepers(&ids()[0], &list_of(0)).is_empty());
+    }
+
+    /// `list` with the coordinator `key` announcing that it leaves.
+    fn announcing_leave(list: &CoordinatorList, key: CoordinatorKey) -> CoordinatorList {
+        let mut announced = list.clone();
+        for coordinator in &mut announced.coordinators {
+            if coordinator.key == key {
+                coordinator.leaving_at = Some(2_000_000_000);
+            }
+        }
+        announced
+    }
+
+    #[test]
+    fn a_leaving_coordinator_is_no_keeper_of_new_chunks() {
+        let before = list_of(4);
+        let leaving = CoordinatorKey([2; 32]);
+        let after = announcing_leave(&before, leaving);
+
+        for id in ids() {
+            let keepers = keepers(&id, &after);
+            assert_eq!(keepers.len(), 2);
+            assert!(!keepers.contains(&leaving));
+            // The same two as when the coordinator is gone from the list.
+            let mut removed = before.clone();
+            removed
+                .coordinators
+                .retain(|coordinator| coordinator.key != leaving);
+            assert_eq!(keepers, self::keepers(&id, &removed));
+        }
+    }
+
+    #[test]
+    fn a_list_without_announcements_picks_the_keepers_it_always_did() {
+        let list = list_of(5);
+        let by_score = |id: &[u8; 32]| top_scoring(id, list.coordinators.iter());
+
+        for id in ids() {
+            assert_eq!(chunk_keepers(&id, &list), by_score(&id));
+            assert_eq!(chunk_holders(&id, &list), by_score(&id));
+        }
+    }
+
+    #[test]
+    fn every_earlier_keeper_is_a_holder_while_the_coordinator_is_listed() {
+        let before = list_of(4);
+        for leaving in [CoordinatorKey([0; 32]), CoordinatorKey([3; 32])] {
+            let after = announcing_leave(&before, leaving);
+            for id in ids() {
+                let holders: Vec<CoordinatorKey> = chunk_holders(&id, &after)
+                    .into_iter()
+                    .map(|coordinator| coordinator.key)
+                    .collect();
+
+                for earlier_keeper in keepers(&id, &before) {
+                    assert!(holders.contains(&earlier_keeper));
+                }
+                // The leaving coordinator is a holder exactly when it kept
+                // the chunk, and then comes after the keepers.
+                let kept_before = keepers(&id, &before).contains(&leaving);
+                assert_eq!(holders.contains(&leaving), kept_before);
+                if kept_before {
+                    assert_eq!(holders.last(), Some(&leaving));
+                }
+            }
+        }
     }
 
     #[test]
