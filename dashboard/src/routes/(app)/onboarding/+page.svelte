@@ -4,7 +4,7 @@
 	 * the NeoWorks account and choose the space. The node says which step
 	 * comes next, so a reload resumes where the operator left off.
 	 */
-	import { Button, LoadingSpinner } from '@neoworks-dev/ui';
+	import { Button, ProgressIndicator } from '@neoworks-dev/ui';
 	import { onMount } from 'svelte';
 
 	import { getOnboarding, type OnboardingStatus } from '#lib/api.ts';
@@ -66,9 +66,7 @@
 		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 		<Button full onclick={load}>Try again</Button>
 	{:else if status === null || view === null}
-		<div class="flex justify-center py-12">
-			<LoadingSpinner />
-		</div>
+		<ProgressIndicator label="Loading" />
 	{:else}
 		<StepIndicator steps={wizardSteps(view)} />
 

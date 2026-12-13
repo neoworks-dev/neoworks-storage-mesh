@@ -1,6 +1,6 @@
 <script lang="ts">
 	/** Account: the NeoWorks account the node is linked to, and what it keeps in the mesh. */
-	import { List, ListItem, StatusBadge } from '@neoworks-dev/ui';
+	import { List, ListItem, ProgressIndicator, StatusBadge } from '@neoworks-dev/ui';
 	import UserIcon from 'phosphor-svelte/lib/UserIcon';
 	import { onMount } from 'svelte';
 
@@ -8,7 +8,6 @@
 	import { getAccountSync, type AccountSync } from '#lib/api.ts';
 	import FilesCard from '#lib/account/FilesCard.svelte';
 	import { describeFailure } from '#lib/failure.ts';
-	import Loading from '#lib/status/Loading.svelte';
 
 	let sync = $state<AccountSync | null>(null);
 	let loadError = $state<string | null>(null);
@@ -30,7 +29,7 @@
 	{#if loadError !== null}
 		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 	{:else if sync === null}
-		<Loading />
+		<ProgressIndicator label="Loading" />
 	{:else if !sync.linked}
 		<List variant="card">
 			<ListItem

@@ -7,6 +7,7 @@
 	import { Card } from '@neoworks-dev/ui';
 
 	import type { AccountFiles } from '../api.ts';
+	import Figure from '../Figure.svelte';
 	import {
 		formatBytes,
 		formatCount,
@@ -14,7 +15,6 @@
 		formatRelative,
 		formatSpan
 	} from '../format.ts';
-	import Figure from '../status/Figure.svelte';
 
 	let { files, readAt }: { files: AccountFiles; readAt: number | null } = $props();
 

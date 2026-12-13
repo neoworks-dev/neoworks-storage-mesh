@@ -1,13 +1,12 @@
 <script lang="ts">
 	/** Activity: what the node stored, renewed and answered, in all and hour by hour. */
-	import { SectionHeader } from '@neoworks-dev/ui';
+	import { ProgressIndicator, SectionHeader } from '@neoworks-dev/ui';
 	import { onMount } from 'svelte';
 
 	import { getActivity, type NodeActivity } from '#lib/api.ts';
 	import ActivityTotals from '#lib/activity/ActivityTotals.svelte';
 	import HourlyChart from '#lib/activity/HourlyChart.svelte';
 	import { describeFailure } from '#lib/failure.ts';
-	import Loading from '#lib/status/Loading.svelte';
 
 	let activity = $state<NodeActivity | null>(null);
 	let loadError = $state<string | null>(null);
@@ -29,7 +28,7 @@
 	{#if loadError !== null}
 		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 	{:else if activity === null}
-		<Loading />
+		<ProgressIndicator label="Loading" />
 	{:else}
 		{@const hours = activity.hours}
 		{@const hourStarts = hours.map((hour) => hour.hour_start)}
@@ -42,10 +41,10 @@
 				<HourlyChart
 					title="Pieces stored"
 					{hourStarts}
-					layers={[
+					series={[
 						{
 							label: 'Stored',
-							tone: 'blue',
+							tone: 'lake',
 							values: hours.map((hour) => hour.pieces_stored)
 						}
 					]}
@@ -53,10 +52,10 @@
 				<HourlyChart
 					title="Repairs"
 					{hourStarts}
-					layers={[
+					series={[
 						{
 							label: 'Repaired',
-							tone: 'blue',
+							tone: 'lake',
 							values: hours.map((hour) => hour.repairs_received)
 						}
 					]}
@@ -64,10 +63,10 @@
 				<HourlyChart
 					title="Renewals"
 					{hourStarts}
-					layers={[
+					series={[
 						{
 							label: 'Renewed',
-							tone: 'blue',
+							tone: 'lake',
 							values: hours.map((hour) => hour.renewals)
 						}
 					]}
@@ -75,15 +74,15 @@
 				<HourlyChart
 					title="Audits"
 					{hourStarts}
-					layers={[
+					series={[
 						{
 							label: 'Passed',
-							tone: 'green',
+							tone: 'lake',
 							values: hours.map((hour) => hour.audits_passed)
 						},
 						{
 							label: 'Not passed',
-							tone: 'red',
+							tone: 'rock',
 							// Never below zero, so a count that is briefly behind cannot draw a bar upside down.
 							values: hours.map((hour) => Math.max(0, hour.audits_asked - hour.audits_passed))
 						}

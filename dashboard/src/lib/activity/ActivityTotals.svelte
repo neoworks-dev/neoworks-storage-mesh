@@ -3,8 +3,8 @@
 	import { Card, SectionHeader } from '@neoworks-dev/ui';
 
 	import type { NodeActivity } from '../api.ts';
+	import Figure from '../Figure.svelte';
 	import { formatCount, formatDateTime, formatPassRate } from '../format.ts';
-	import Figure from '../status/Figure.svelte';
 
 	let { activity }: { activity: NodeActivity } = $props();
 

@@ -4,7 +4,7 @@
 	 * would earn at its price. The two come from separate requests and show
 	 * separately, since the coordinator can fail one and not the other.
 	 */
-	import { Button, Card } from '@neoworks-dev/ui';
+	import { Button, Card, ProgressIndicator } from '@neoworks-dev/ui';
 	import { onMount } from 'svelte';
 
 	import {
@@ -16,7 +16,6 @@
 	import EarnedTokens from '#lib/earnings/EarnedTokens.svelte';
 	import EstimatedReturnsCard from '#lib/earnings/EstimatedReturnsCard.svelte';
 	import { settle, type Loaded } from '#lib/loaded.ts';
-	import Loading from '#lib/status/Loading.svelte';
 
 	let earnings = $state<Loaded<TokenEarnings>>({ kind: 'loading' });
 	let returns = $state<Loaded<EstimatedReturns>>({ kind: 'loading' });
@@ -45,7 +44,7 @@
 
 <div class="flex flex-col gap-4">
 	{#if earnings.kind === 'loading' || returns.kind === 'loading'}
-		<Loading />
+		<ProgressIndicator label="Loading" />
 	{/if}
 
 	{#if earnings.kind === 'ready'}

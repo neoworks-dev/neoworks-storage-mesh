@@ -9,8 +9,8 @@
 	import { runSpeedTest, type OnboardingStatus } from '../api.ts';
 	import Countdown from '../Countdown.svelte';
 	import { describeFailure } from '../failure.ts';
+	import Figure from '../Figure.svelte';
 	import { formatBitsPerSecond, formatWait } from '../format.ts';
-	import Figure from './Figure.svelte';
 
 	let {
 		status,
@@ -75,7 +75,7 @@
 					detail={lastTest.passed
 						? undefined
 						: `Needs ${formatBitsPerSecond(status.minimum_upload_bits_per_second)}`}
-					problem={!lastTest.passed}
+					tone={lastTest.passed ? 'default' : 'danger'}
 				/>
 				<Figure
 					label="Download"

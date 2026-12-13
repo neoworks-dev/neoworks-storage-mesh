@@ -5,6 +5,7 @@
 		Card,
 		List,
 		ListItem,
+		ProgressIndicator,
 		Select,
 		StatusBadge,
 		TextField
@@ -22,6 +23,7 @@
 		type OperatorSettings
 	} from '#lib/api.ts';
 	import { describeFailure } from '#lib/failure.ts';
+	import Figure from '#lib/Figure.svelte';
 	import {
 		bytesFromUnit,
 		formatBytes,
@@ -30,9 +32,9 @@
 		percentOf,
 		splitIntoUnit
 	} from '#lib/format.ts';
-	import Figure from '#lib/status/Figure.svelte';
-	import Loading from '#lib/status/Loading.svelte';
-	import UsageBar from '#lib/status/UsageBar.svelte';
+
+	/** A bar this full or fuller is shown in the warning colour. */
+	const NEARLY_FULL_PERCENT = 90;
 
 	let status = $state<NodeStatus | null>(null);
 	let settings = $state<OperatorSettings | null>(null);
@@ -49,6 +51,7 @@
 	let usedPercent = $derived(
 		status?.offered_bytes == null ? 0 : percentOf(status.used_bytes, status.offered_bytes)
 	);
+	let nearlyFull = $derived(usedPercent >= NEARLY_FULL_PERCENT);
 
 	onMount(async () => {
 		// The notice about setup is a nicety. If the node cannot answer it, the
@@ -119,7 +122,7 @@
 	{#if loadError !== null}
 		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 	{:else if status === null || settings === null}
-		<Loading />
+		<ProgressIndicator label="Loading" />
 	{:else}
 		<Card variant="elevated" padding="lg">
 			<div class="flex flex-col gap-4">
@@ -135,7 +138,13 @@
 				</div>
 
 				{#if status.offered_bytes !== null}
-					<UsageBar percent={usedPercent} />
+					<!-- `inherit` takes the text colour, which turns the bar to the warning colour when nearly full. -->
+					<ProgressIndicator
+						label="Space used"
+						value={usedPercent}
+						tone={nearlyFull ? 'inherit' : 'default'}
+						class={nearlyFull ? 'text-warning' : ''}
+					/>
 					<div class="flex justify-between text-caption text-muted tabular-nums">
 						<span>{Math.round(usedPercent)}% used</span>
 						<span>{formatBytes(status.free_bytes ?? 0)} free</span>

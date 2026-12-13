@@ -3,12 +3,12 @@
 	 * What the node's space would earn at its price. The two amounts are
 	 * estimates, and the badge says so, so they are not read as earnings.
 	 */
-	import { Card, SectionHeader, StatusBadge } from '@neoworks-dev/ui';
+	import { Button, Card, SectionHeader, StatusBadge } from '@neoworks-dev/ui';
 
 	import { resolve } from '$app/paths';
 	import type { EstimatedReturns } from '../api.ts';
+	import Figure from '../Figure.svelte';
 	import { formatClass, formatEuros, formatPricePerTb, formatTokens } from '../format.ts';
-	import Figure from '../status/Figure.svelte';
 
 	let { returns }: { returns: EstimatedReturns } = $props();
 </script>
@@ -52,7 +52,7 @@
 					<span>{formatPricePerTb(returns.tokens_per_tb_month)}</span>
 				{/if}
 				{#if returns.offered_bytes === null}
-					<a class="text-text underline" href={resolve('/(app)')}>Set space offered</a>
+					<Button variant="ghost" size="sm" href={resolve('/(app)')}>Set space offered</Button>
 				{/if}
 			</div>
 		</div>

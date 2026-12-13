@@ -3,7 +3,6 @@
 	import { Button, Card, List, ListItem } from '@neoworks-dev/ui';
 	import CheckCircleIcon from 'phosphor-svelte/lib/CheckCircleIcon';
 
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 
 	import type { OnboardingStatus } from '../api.ts';
@@ -43,6 +42,6 @@
 			/>
 		</List>
 
-		<Button variant="primary" full onclick={() => goto(resolve('/(app)'))}>Open overview</Button>
+		<Button variant="primary" full href={resolve('/(app)')}>Open overview</Button>
 	</div>
 </Card>

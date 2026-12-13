@@ -5,8 +5,8 @@
 
 	import { resolve } from '$app/paths';
 	import type { TokenEarnings } from '../api.ts';
+	import Figure from '../Figure.svelte';
 	import { formatEuros, formatTokens } from '../format.ts';
-	import Figure from '../status/Figure.svelte';
 
 	let { earnings }: { earnings: TokenEarnings } = $props();
 

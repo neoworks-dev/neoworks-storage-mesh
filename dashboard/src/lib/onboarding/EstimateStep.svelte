@@ -4,12 +4,12 @@
 	 * here is only a question to the coordinator's prices, and the space is
 	 * chosen for real in the last step, which starts from this size.
 	 */
-	import { Button, Card, LoadingSpinner } from '@neoworks-dev/ui';
+	import { Button, Card, Disclosure, LoadingSpinner } from '@neoworks-dev/ui';
 
 	import { getOnboardingEstimate, type OnboardingEstimate } from '../api.ts';
 	import { describeFailure } from '../failure.ts';
+	import Figure from '../Figure.svelte';
 	import { formatClass, formatEuros, formatPricePerTb } from '../format.ts';
-	import Figure from './Figure.svelte';
 	import SpaceInput from './SpaceInput.svelte';
 
 	/**
@@ -100,15 +100,14 @@
 						/>
 					</div>
 				{/if}
-				<details class="text-body-small text-muted">
-					<summary class="cursor-pointer">Details</summary>
-					<div class="mt-2 flex flex-col gap-2 text-caption">
+				<Disclosure title="Details" class="-mx-5">
+					<div class="flex flex-col gap-2 text-body-small">
 						{#if estimate.class !== null}
 							<p>{estimate.assumptions}</p>
 						{/if}
 						<p>{estimate.note}</p>
 					</div>
-				</details>
+				</Disclosure>
 			</div>
 		{:else if loading}
 			<div class="flex justify-center">
