@@ -1,20 +1,12 @@
 /*
  * The dashboard's look comes from the NeoWorks design system: Tailwind 4 and
- * the shared tokens (`bg-elevated`, `text-muted`, `border-line` ...). Pages
- * use those classes and the components of `@neoworks-dev/ui` directly.
+ * the shared tokens (`bg-canvas`, `text-muted`, `border-line` ...). Pages use
+ * those classes and the components of `@neoworks-dev/ui` directly. The fonts
+ * are bundled with the dashboard (imported in `+layout.svelte`), as the
+ * node's LAN box may be offline.
  */
 @import 'tailwindcss';
 @import '@neoworks-dev/ui/styles';
 
 /* Tailwind skips `node_modules`, so the design system's components are scanned explicitly. */
 @source "../node_modules/@neoworks-dev/ui/src";
-
-/*
- * The fonts are bundled with the dashboard (imported in `+layout.svelte`), as
- * the node's LAN box may be offline. The package names them `Geist`, but the
- * bundled variable fonts are called `Geist Variable` and `Geist Mono Variable`.
- */
-:root {
-	--font-sans: 'Geist Variable', 'Geist', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-	--font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, 'SF Mono', monospace;
-}

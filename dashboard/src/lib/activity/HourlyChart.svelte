@@ -34,14 +34,14 @@
 
 	// Written out in full so that Tailwind finds each class name.
 	const barClasses: Record<Tone, string> = {
-		blue: 'fill-blue',
-		green: 'fill-green',
-		red: 'fill-red'
+		blue: 'fill-lake',
+		green: 'fill-pine',
+		red: 'fill-rock'
 	};
 	const swatchClasses: Record<Tone, string> = {
-		blue: 'bg-blue',
-		green: 'bg-green',
-		red: 'bg-red'
+		blue: 'bg-lake',
+		green: 'bg-pine',
+		red: 'bg-rock'
 	};
 
 	let valuesByLayer = $derived(layers.map((layer) => layer.values));
@@ -71,12 +71,12 @@
 </script>
 
 <div class="min-w-0">
-	<Card surface="elevated">
+	<Card variant="elevated">
 		<div class="flex flex-col gap-3">
 			<div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-				<h3 class="text-sm font-semibold text-default">{title}</h3>
+				<h3 class="text-body-small font-medium">{title}</h3>
 				{#if layers.length > 1}
-					<ul class="flex gap-3 text-xs text-muted">
+					<ul class="flex gap-3 text-caption text-muted">
 						{#each layers as layer (layer.label)}
 							<li class="flex items-center gap-1.5">
 								<span class="size-2 rounded-full {swatchClasses[layer.tone]}"></span>
@@ -89,7 +89,7 @@
 
 			<div class="flex h-28 gap-2">
 				<div
-					class="flex w-8 flex-none flex-col justify-between text-right text-2xs leading-none text-faint tabular-nums"
+					class="flex w-8 flex-none flex-col justify-between text-right text-caption leading-none text-faint tabular-nums"
 					aria-hidden="true"
 				>
 					<span>{formatCount(ceiling)}</span>
@@ -122,7 +122,7 @@
 							<title>{describeHour(hour)}</title>
 							<!-- A faint slot behind every hour, so quiet hours show as empty, not missing. -->
 							<rect
-								class="fill-raised"
+								class="fill-sunken"
 								x={hour * slotWidth + BAR_MARGIN}
 								y="0"
 								width={slotWidth - 2 * BAR_MARGIN}
@@ -151,13 +151,13 @@
 				</svg>
 			</div>
 
-			<div class="flex justify-between pl-10 text-2xs text-faint" aria-hidden="true">
+			<div class="flex justify-between pl-10 text-caption text-faint" aria-hidden="true">
 				<span>{formatClockTime(hourStarts[0])}</span>
 				<span>now</span>
 			</div>
 
 			{#if total === 0}
-				<p class="text-xs text-dim">No activity</p>
+				<p class="text-caption text-faint">No activity</p>
 			{/if}
 		</div>
 	</Card>

@@ -47,13 +47,13 @@
 
 <div class="mx-auto flex min-h-dvh w-full max-w-3xl flex-col gap-4 px-4 pt-3 {onboarding ? 'pb-6' : 'pb-28'}">
 	<header class="flex items-center justify-between gap-3">
-		<span class="text-sm font-medium text-muted">Node dashboard</span>
+		<span class="text-body-small font-medium text-muted">Node dashboard</span>
 		<Button variant="ghost" size="sm" icon={SignOutIcon} onclick={signOut} disabled={signingOut}>
 			Sign out
 		</Button>
 	</header>
 	{#if signOutError !== null}
-		<p class="text-sm text-red" role="alert">Could not sign out. {signOutError}</p>
+		<p class="text-body-small text-danger" role="alert">Could not sign out. {signOutError}</p>
 	{/if}
 
 	<main>

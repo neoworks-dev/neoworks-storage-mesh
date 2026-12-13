@@ -12,21 +12,21 @@
 		/** A second, smaller line, such as the same amount in tokens. */
 		detail?: string;
 		size?: 'md' | 'lg';
-		/** `amber` marks a number that needs a look. */
-		tone?: 'default' | 'amber';
+		/** `warning` marks a number that needs a look. */
+		tone?: 'default' | 'warning';
 	} = $props();
 </script>
 
 <div class="flex min-w-0 flex-col gap-0.5">
 	<span
-		class="font-semibold tabular-nums {size === 'lg' ? 'text-4xl' : 'text-xl'} {tone === 'amber'
-			? 'text-amber'
-			: 'text-default'}"
+		class="tabular-nums {size === 'lg' ? 'text-heading' : 'text-title'} {tone === 'warning'
+			? 'text-warning'
+			: 'text-text'}"
 	>
 		{value}
 	</span>
-	<span class="text-xs text-muted">{label}</span>
+	<span class="text-caption text-muted">{label}</span>
 	{#if detail !== undefined}
-		<span class="text-xs text-dim tabular-nums">{detail}</span>
+		<span class="text-caption text-faint tabular-nums">{detail}</span>
 	{/if}
 </div>

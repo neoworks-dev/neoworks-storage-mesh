@@ -53,17 +53,17 @@
 	}
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<div class="flex flex-col gap-5">
-		<h2 class="text-xl font-semibold text-default">Test your connection</h2>
+		<h2 class="text-title">Test your connection</h2>
 
 		{#if running}
 			<div class="flex flex-col gap-1">
-				<div class="flex items-center gap-3 text-sm text-default">
+				<div class="flex items-center gap-3 text-body-small">
 					<LoadingSpinner size={20} label="Measuring" />
 					<span>Measuring… {formatWait(secondsRunning)}</span>
 				</div>
-				<p class="text-xs text-muted">Keep this page open.</p>
+				<p class="text-caption text-muted">Keep this page open.</p>
 			</div>
 		{:else if lastTest !== null}
 			<div class="grid grid-cols-2 gap-4">
@@ -85,7 +85,7 @@
 				/>
 			</div>
 			{#if !lastTest.passed}
-				<p class="text-sm text-amber" role="status">{lastTest.message}</p>
+				<p class="text-body-small text-warning" role="status">{lastTest.message}</p>
 			{/if}
 		{:else}
 			<Figure
@@ -95,12 +95,12 @@
 		{/if}
 
 		{#if waitUntil !== null}
-			<p class="text-sm text-amber" role="alert">
+			<p class="text-body-small text-warning" role="alert">
 				Try again in
 				<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
 			</p>
 		{:else if errorMessage !== null}
-			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+			<p class="text-body-small text-danger" role="alert">{errorMessage}</p>
 		{/if}
 
 		<Button variant="primary" full onclick={measure} disabled={running || waitUntil !== null}>

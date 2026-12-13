@@ -1,7 +1,7 @@
 <script lang="ts">
 	/** The last screen: what was set up, and the way on to the Overview. */
-	import { Button, Card, IconCircle, ListRow } from '@neoworks-dev/ui';
-	import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
+	import { Button, Card, List, ListItem } from '@neoworks-dev/ui';
+	import CheckCircleIcon from 'phosphor-svelte/lib/CheckCircleIcon';
 
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
@@ -26,21 +26,22 @@
 	});
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<div class="flex flex-col gap-5">
 		<div class="flex items-center gap-3">
-			<IconCircle icon={CheckIcon} tone="green" />
-			<h2 class="text-xl font-semibold text-default">Your node is set up</h2>
+			<CheckCircleIcon size={28} weight="fill" class="shrink-0 text-success" />
+			<h2 class="text-title">Your node is set up</h2>
 		</div>
 
-		<div class="flex flex-col gap-2">
-			<ListRow title={connection} subtitle="Connection" />
-			<ListRow title={status.account_email ?? 'Linked'} subtitle="Account" />
-			<ListRow
-				title={status.offered_bytes === null ? 'Not set' : formatBytes(status.offered_bytes)}
-				subtitle="Space offered"
+		<List variant="card" dividers>
+			<ListItem headline={connection} supportingText="Connection" lines={1} />
+			<ListItem headline={status.account_email ?? 'Linked'} supportingText="Account" lines={1} />
+			<ListItem
+				headline={status.offered_bytes === null ? 'Not set' : formatBytes(status.offered_bytes)}
+				supportingText="Space offered"
+				lines={1}
 			/>
-		</div>
+		</List>
 
 		<Button variant="primary" full onclick={() => goto(resolve('/(app)'))}>Open overview</Button>
 	</div>

@@ -4,7 +4,7 @@
 	 * The node opens the account with the password, links itself to it and
 	 * keeps the account's key, not the password.
 	 */
-	import { Button, Card } from '@neoworks-dev/ui';
+	import { Button, Card, TextField } from '@neoworks-dev/ui';
 
 	import {
 		ApiError,
@@ -14,7 +14,6 @@
 		type OnboardingStatus
 	} from '../api.ts';
 	import { describeFailure } from '../failure.ts';
-	import TextField from '../TextField.svelte';
 
 	let { onstatus }: { onstatus: (status: OnboardingStatus) => void } = $props();
 
@@ -60,11 +59,11 @@
 	}
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<form onsubmit={signIn} class="flex flex-col gap-5">
 		<div class="flex flex-col gap-1">
-			<h2 class="text-xl font-semibold text-default">Link your NeoWorks account</h2>
-			<p class="text-sm text-muted">Earnings go to this account.</p>
+			<h2 class="text-title">Link your NeoWorks account</h2>
+			<p class="text-body-small text-muted">Earnings go to this account.</p>
 		</div>
 
 		<TextField
@@ -83,7 +82,7 @@
 		/>
 
 		{#if errorMessage !== null}
-			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+			<p class="text-body-small text-danger" role="alert">{errorMessage}</p>
 		{/if}
 
 		<Button type="submit" variant="primary" full disabled={busy}>

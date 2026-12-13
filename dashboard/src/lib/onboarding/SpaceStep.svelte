@@ -38,14 +38,14 @@
 	}
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<form onsubmit={save} class="flex flex-col gap-5">
-		<h2 class="text-xl font-semibold text-default">Choose your space</h2>
+		<h2 class="text-title">Choose your space</h2>
 
 		<SpaceInput bind:bytes label="Space to offer" />
 
 		{#if errorMessage !== null}
-			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+			<p class="text-body-small text-danger" role="alert">{errorMessage}</p>
 		{/if}
 
 		<Button type="submit" variant="primary" full disabled={saving}>

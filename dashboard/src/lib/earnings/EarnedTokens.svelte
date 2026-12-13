@@ -1,6 +1,6 @@
 <script lang="ts">
 	/** What the node earned: held until the month ends, released, and spendable. */
-	import { Card, IconCircle, ListRow } from '@neoworks-dev/ui';
+	import { Card, List, ListItem } from '@neoworks-dev/ui';
 	import UserIcon from 'phosphor-svelte/lib/UserIcon';
 
 	import { resolve } from '$app/paths';
@@ -14,7 +14,7 @@
 	let earnedInAll = $derived(earnings.held_microtokens + earnings.released_microtokens);
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<div class="flex flex-col gap-5">
 		<Figure
 			size="lg"
@@ -41,23 +41,18 @@
 			/>
 		</div>
 
-		{#if earnings.operator_email === null}
-			<ListRow
-				title="Link an account"
-				subtitle="Released tokens wait until you do"
-				href={resolve('/(app)/onboarding')}
-				chevron
-			>
-				{#snippet leading()}
-					<IconCircle icon={UserIcon} tone="amber" size="sm" />
-				{/snippet}
-			</ListRow>
-		{:else}
-			<ListRow title={earnings.operator_email} subtitle="Paid to">
-				{#snippet leading()}
-					<IconCircle icon={UserIcon} size="sm" />
-				{/snippet}
-			</ListRow>
-		{/if}
+		<List variant="card">
+			{#if earnings.operator_email === null}
+				<ListItem
+					headline="Link an account"
+					supportingText="Released tokens wait until you do"
+					icon={UserIcon}
+					href={resolve('/(app)/onboarding')}
+					chevron
+				/>
+			{:else}
+				<ListItem headline={earnings.operator_email} supportingText="Paid to" icon={UserIcon} />
+			{/if}
+		</List>
 	</div>
 </Card>

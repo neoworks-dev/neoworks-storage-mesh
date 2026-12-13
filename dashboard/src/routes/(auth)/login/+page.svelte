@@ -1,12 +1,11 @@
 <script lang="ts">
-	import { Button } from '@neoworks-dev/ui';
+	import { Button, TextField } from '@neoworks-dev/ui';
 
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { logIn } from '#lib/api.ts';
 	import Countdown from '#lib/Countdown.svelte';
 	import { describeFailure } from '#lib/failure.ts';
-	import TextField from '#lib/TextField.svelte';
 
 	let password = $state('');
 	let busy = $state(false);
@@ -34,7 +33,7 @@
 	<title>Sign in · Node dashboard</title>
 </svelte:head>
 
-<h1 class="text-xl font-semibold text-default">Sign in</h1>
+<h1 class="text-title">Sign in</h1>
 
 <form onsubmit={submit} class="flex flex-col gap-4">
 	<TextField
@@ -46,12 +45,12 @@
 	/>
 
 	{#if waitUntil !== null}
-		<p class="text-sm text-amber" role="alert">
+		<p class="text-body-small text-warning" role="alert">
 			Too many attempts. Try again in
 			<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
 		</p>
 	{:else if errorMessage !== null}
-		<p class="text-sm text-red" role="alert">{errorMessage}</p>
+		<p class="text-body-small text-danger" role="alert">{errorMessage}</p>
 	{/if}
 
 	<Button type="submit" variant="primary" full disabled={busy || waitUntil !== null}>

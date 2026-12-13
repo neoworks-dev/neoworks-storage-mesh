@@ -16,11 +16,11 @@
 <section>
 	<SectionHeader title="Estimated per month">
 		{#snippet action()}
-			<StatusBadge tone="blue">Estimate</StatusBadge>
+			<StatusBadge tone="info">Estimate</StatusBadge>
 		{/snippet}
 	</SectionHeader>
 
-	<Card surface="elevated" padding="lg">
+	<Card variant="elevated" padding="lg">
 		<div class="flex flex-col gap-5">
 			<div class="grid grid-cols-2 gap-3">
 				{#if returns.estimated_microtokens_per_month_if_full === null}
@@ -44,15 +44,15 @@
 				{/if}
 			</div>
 
-			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted">
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-body-small text-muted">
 				{#if returns.class === null || returns.tokens_per_tb_month === null}
 					<StatusBadge>No price yet</StatusBadge>
 				{:else}
-					<StatusBadge tone="violet">{formatClass(returns.class)}</StatusBadge>
+					<StatusBadge>{formatClass(returns.class)}</StatusBadge>
 					<span>{formatPricePerTb(returns.tokens_per_tb_month)}</span>
 				{/if}
 				{#if returns.offered_bytes === null}
-					<a class="text-default underline" href={resolve('/(app)')}>Set space offered</a>
+					<a class="text-text underline" href={resolve('/(app)')}>Set space offered</a>
 				{/if}
 			</div>
 		</div>

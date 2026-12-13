@@ -5,9 +5,9 @@
 	let { steps }: { steps: WizardStep[] } = $props();
 
 	const barColors = {
-		done: 'bg-green',
-		current: 'bg-action',
-		upcoming: 'bg-line'
+		done: 'bg-success',
+		current: 'bg-fill',
+		upcoming: 'bg-pressed'
 	};
 
 	// Once everything is done no step is current, and the last one is named.
@@ -18,9 +18,9 @@
 </script>
 
 <div class="flex flex-col gap-2">
-	<div class="flex items-baseline justify-between text-sm">
-		<span class="font-medium text-default">{steps[shownIndex]?.label}</span>
-		<span class="text-xs text-muted">{shownIndex + 1} of {steps.length}</span>
+	<div class="flex items-baseline justify-between text-body-small">
+		<span class="font-medium">{steps[shownIndex]?.label}</span>
+		<span class="text-caption text-muted">{shownIndex + 1} of {steps.length}</span>
 	</div>
 	<ol class="flex gap-1.5" aria-label="Setup steps">
 		{#each steps as step (step.view)}

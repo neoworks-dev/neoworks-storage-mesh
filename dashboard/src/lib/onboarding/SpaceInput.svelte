@@ -4,9 +4,8 @@
 	 * `bytes` follows what the person types, and is `null` while the box is
 	 * empty or not above zero.
 	 */
-	import { Select, Slider } from '@neoworks-dev/ui';
+	import { Select, Slider, TextField } from '@neoworks-dev/ui';
 
-	import TextField from '../TextField.svelte';
 	import { BYTES_PER_GB, bytesFromUnit, splitIntoUnit } from '../format.ts';
 
 	/** The slider covers 100 GB to 10 TB; larger sizes are typed. */
@@ -55,7 +54,7 @@
 </script>
 
 <div class="flex flex-col gap-3">
-	<div class="flex items-end gap-2">
+	<div class="flex items-start gap-2">
 		<TextField
 			{label}
 			value={amountText}
@@ -63,9 +62,10 @@
 			inputmode="decimal"
 			autocomplete="off"
 		/>
-		<!-- The select takes no class, so its button is stretched to the field's height from here. -->
-		<div class="w-24 shrink-0 [&>div>button]:h-11">
+		<div class="w-28 shrink-0">
 			<Select
+				variant="filled"
+				label="Unit"
 				value={unit}
 				onChange={readUnit}
 				options={[

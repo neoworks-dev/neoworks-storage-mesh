@@ -63,7 +63,7 @@
 
 <div class="flex flex-col gap-5">
 	{#if loadError !== null}
-		<p class="text-sm text-red" role="alert">{loadError}</p>
+		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 		<Button full onclick={load}>Try again</Button>
 	{:else if status === null || view === null}
 		<div class="flex justify-center py-12">

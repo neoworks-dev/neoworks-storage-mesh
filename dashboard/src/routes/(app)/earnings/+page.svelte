@@ -44,7 +44,7 @@
 </svelte:head>
 
 <div class="flex flex-col gap-4">
-	<h1 class="text-xl font-semibold text-default">Earnings</h1>
+	<h1 class="text-title">Earnings</h1>
 
 	{#if earnings.kind === 'loading' || returns.kind === 'loading'}
 		<Loading />
@@ -54,21 +54,21 @@
 		<EarnedTokens earnings={earnings.value} />
 	{:else if earnings.kind === 'unavailable'}
 		<!-- The node's reason, such as having no coordinator, is a normal state. -->
-		<Card surface="elevated">
-			<p class="text-sm text-muted" role="status">{earnings.message}</p>
+		<Card variant="elevated">
+			<p class="text-body-small text-muted" role="status">{earnings.message}</p>
 		</Card>
 	{:else if earnings.kind === 'failed'}
-		<p class="text-sm text-red" role="alert">{earnings.message}</p>
+		<p class="text-body-small text-danger" role="alert">{earnings.message}</p>
 	{/if}
 
 	{#if returns.kind === 'ready'}
 		<EstimatedReturnsCard returns={returns.value} />
 	{:else if returns.kind === 'unavailable'}
-		<Card surface="elevated">
-			<p class="text-sm text-muted" role="status">{returns.message}</p>
+		<Card variant="elevated">
+			<p class="text-body-small text-muted" role="status">{returns.message}</p>
 		</Card>
 	{:else if returns.kind === 'failed'}
-		<p class="text-sm text-red" role="alert">{returns.message}</p>
+		<p class="text-body-small text-danger" role="alert">{returns.message}</p>
 	{/if}
 
 	{#if canTryAgain}

@@ -1,6 +1,14 @@
 <script lang="ts">
 	/** Overview: how much space the node offers and uses, and how to change it. */
-	import { Button, Card, IconCircle, ListRow, Select, StatusBadge } from '@neoworks-dev/ui';
+	import {
+		Button,
+		Card,
+		List,
+		ListItem,
+		Select,
+		StatusBadge,
+		TextField
+	} from '@neoworks-dev/ui';
 	import RocketIcon from 'phosphor-svelte/lib/RocketIcon';
 	import { onMount } from 'svelte';
 
@@ -25,7 +33,6 @@
 	import Figure from '#lib/status/Figure.svelte';
 	import Loading from '#lib/status/Loading.svelte';
 	import UsageBar from '#lib/status/UsageBar.svelte';
-	import TextField from '#lib/TextField.svelte';
 
 	let status = $state<NodeStatus | null>(null);
 	let settings = $state<OperatorSettings | null>(null);
@@ -103,29 +110,27 @@
 </svelte:head>
 
 <div class="flex flex-col gap-4">
-	<h1 class="text-xl font-semibold text-default">Overview</h1>
+	<h1 class="text-title">Overview</h1>
 
 	{#if setupUnfinished}
-		<ListRow title="Finish setup" href={resolve('/(app)/onboarding')} chevron>
-			{#snippet leading()}
-				<IconCircle icon={RocketIcon} tone="amber" size="sm" />
-			{/snippet}
-		</ListRow>
+		<List variant="card">
+			<ListItem headline="Finish setup" icon={RocketIcon} href={resolve('/(app)/onboarding')} chevron />
+		</List>
 	{/if}
 
 	{#if loadError !== null}
-		<p class="text-sm text-red" role="alert">{loadError}</p>
+		<p class="text-body-small text-danger" role="alert">{loadError}</p>
 	{:else if status === null || settings === null}
 		<Loading />
 	{:else}
-		<Card surface="elevated" padding="lg">
+		<Card variant="elevated" padding="lg">
 			<div class="flex flex-col gap-4">
 				<div class="flex items-end justify-between gap-3">
 					<Figure size="lg" value={formatBytes(status.used_bytes)} label="Stored" />
 					{#if status.offered_bytes === null}
-						<StatusBadge tone="amber">No space offered</StatusBadge>
+						<StatusBadge tone="warning">No space offered</StatusBadge>
 					{:else}
-						<span class="pb-5 text-sm text-muted tabular-nums">
+						<span class="pb-5 text-body-small text-muted tabular-nums">
 							of {formatBytes(status.offered_bytes)}
 						</span>
 					{/if}
@@ -133,7 +138,7 @@
 
 				{#if status.offered_bytes !== null}
 					<UsageBar percent={usedPercent} />
-					<div class="flex justify-between text-xs text-muted tabular-nums">
+					<div class="flex justify-between text-caption text-muted tabular-nums">
 						<span>{Math.round(usedPercent)}% used</span>
 						<span>{formatBytes(status.free_bytes ?? 0)} free</span>
 					</div>
@@ -142,33 +147,33 @@
 		</Card>
 
 		<div class="grid grid-cols-2 gap-4">
-			<Card surface="elevated" padding="lg">
+			<Card variant="elevated" padding="lg">
 				<Figure value={formatCount(status.pieces_held)} label="Pieces" />
 			</Card>
-			<Card surface="elevated" padding="lg">
+			<Card variant="elevated" padding="lg">
 				<Figure value={formatUptime(status.uptime_seconds)} label="Uptime" />
 			</Card>
 		</div>
 
-		<Card surface="elevated" padding="lg">
+		<Card variant="elevated" padding="lg">
 			<form onsubmit={save} class="flex flex-col gap-4">
-				<h2 class="text-sm font-semibold text-default">Space offered</h2>
+				<h2 class="text-title">Space offered</h2>
 
-				<div class="flex items-end gap-2">
-					<div class="min-w-0 flex-1">
-						<TextField
-							label="Amount"
-							bind:value={amountText}
-							type="number"
-							min="0"
-							step="any"
-							inputmode="decimal"
-							supportingText="At least {formatBytes(settings.used_bytes)}"
-							required
-						/>
-					</div>
-					<div class="pb-6">
+				<div class="flex items-start gap-2">
+					<TextField
+						label="Amount"
+						bind:value={amountText}
+						type="number"
+						min="0"
+						step="any"
+						inputmode="decimal"
+						supportingText="At least {formatBytes(settings.used_bytes)}"
+						required
+					/>
+					<div class="w-28 shrink-0">
 						<Select
+							variant="filled"
+							label="Unit"
 							value={unit}
 							onChange={(value) => (unit = value === 'TB' ? 'TB' : 'GB')}
 							options={[
@@ -180,7 +185,7 @@
 				</div>
 
 				{#if saveError !== null}
-					<p class="text-sm text-red" role="alert">{saveError}</p>
+					<p class="text-body-small text-danger" role="alert">{saveError}</p>
 				{/if}
 
 				<div class="flex items-center gap-3">
@@ -188,7 +193,7 @@
 						{saving ? 'Saving…' : 'Save'}
 					</Button>
 					{#if saved}
-						<StatusBadge tone="green">Saved</StatusBadge>
+						<StatusBadge tone="success">Saved</StatusBadge>
 					{/if}
 				</div>
 			</form>

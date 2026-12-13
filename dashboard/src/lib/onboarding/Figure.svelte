@@ -16,9 +16,9 @@
 </script>
 
 <div class="flex min-w-0 flex-col gap-1">
-	<span class="text-xs text-muted">{label}</span>
-	<span class="text-2xl font-semibold {problem ? 'text-red' : 'text-default'}">{value}</span>
+	<span class="text-caption text-muted">{label}</span>
+	<span class="text-title {problem ? 'text-danger' : 'text-text'}">{value}</span>
 	{#if detail !== undefined}
-		<span class="text-xs text-muted">{detail}</span>
+		<span class="text-caption text-muted">{detail}</span>
 	{/if}
 </div>

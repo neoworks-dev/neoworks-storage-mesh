@@ -61,28 +61,28 @@
 	});
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<div class="flex flex-col gap-5">
-		<h2 class="text-xl font-semibold text-default">What you could earn</h2>
+		<h2 class="text-title">What you could earn</h2>
 
 		<SpaceInput bind:bytes label="Space" />
 
 		{#if bytes === null}
-			<p class="text-sm text-muted">Enter more than zero.</p>
+			<p class="text-body-small text-muted">Enter more than zero.</p>
 		{/if}
 
 		{#if errorMessage !== null}
-			<p class="text-sm text-red" role="alert">{errorMessage}</p>
+			<p class="text-body-small text-danger" role="alert">{errorMessage}</p>
 		{/if}
 
 		{#if estimate !== null}
 			<!-- The old answer stays while a new one is on its way, but fades. -->
 			<div
-				class="flex flex-col gap-4 transition-opacity duration-base {loading ? 'opacity-50' : ''}"
+				class="flex flex-col gap-4 transition-opacity duration-200 {loading ? 'opacity-50' : ''}"
 				aria-live="polite"
 			>
 				{#if estimate.class === null}
-					<p class="text-sm text-amber">{estimate.assumptions}</p>
+					<p class="text-body-small text-warning">{estimate.assumptions}</p>
 				{:else}
 					<div class="grid grid-cols-2 gap-4">
 						<Figure
@@ -100,9 +100,9 @@
 						/>
 					</div>
 				{/if}
-				<details class="text-sm text-muted">
+				<details class="text-body-small text-muted">
 					<summary class="cursor-pointer">Details</summary>
-					<div class="mt-2 flex flex-col gap-2 text-xs">
+					<div class="mt-2 flex flex-col gap-2 text-caption">
 						{#if estimate.class !== null}
 							<p>{estimate.assumptions}</p>
 						{/if}

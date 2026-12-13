@@ -8,7 +8,7 @@
 </script>
 
 <div
-	class="h-2 w-full overflow-hidden rounded-full bg-raised"
+	class="h-2 w-full overflow-hidden rounded-full bg-pressed"
 	role="progressbar"
 	aria-label="Space used"
 	aria-valuemin="0"
@@ -16,9 +16,9 @@
 	aria-valuenow={Math.round(percent)}
 >
 	<div
-		class="h-full rounded-full transition-[width] duration-slow {percent >= NEARLY_FULL_PERCENT
-			? 'bg-amber'
-			: 'bg-default'}"
+		class="h-full rounded-full transition-[width] duration-500 {percent >= NEARLY_FULL_PERCENT
+			? 'bg-warning'
+			: 'bg-fill'}"
 		style:width="{percent}%"
 	></div>
 </div>

@@ -19,7 +19,7 @@
 		{/snippet}
 	</SectionHeader>
 
-	<Card surface="elevated" padding="lg">
+	<Card variant="elevated" padding="lg">
 		<div class="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-4">
 			<Figure value={formatCount(totals.pieces_stored)} label="Pieces stored" />
 			<Figure value={formatCount(totals.repairs_received)} label="Repairs" />

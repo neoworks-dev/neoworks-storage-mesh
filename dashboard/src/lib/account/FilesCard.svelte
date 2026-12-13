@@ -28,7 +28,7 @@
 	]);
 </script>
 
-<Card surface="elevated" padding="lg">
+<Card variant="elevated" padding="lg">
 	<div class="flex flex-col gap-5">
 		<div class="grid grid-cols-3 gap-3">
 			<Figure value={formatCount(files.file_count)} label="Files" />
@@ -37,20 +37,20 @@
 				value={formatCount(files.files_at_risk)}
 				label="At risk"
 				detail="Due within {formatSpan(files.risk_window_seconds)}"
-				tone={files.files_at_risk > 0 ? 'amber' : 'default'}
+				tone={files.files_at_risk > 0 ? 'warning' : 'default'}
 			/>
 		</div>
 
-		<dl class="flex flex-col divide-y divide-line-faint text-sm">
+		<dl class="flex flex-col divide-y divide-line text-body-small">
 			{#each moments as moment (moment.label)}
 				<div class="flex items-baseline justify-between gap-3 py-2.5">
 					<dt class="text-muted">{moment.label}</dt>
 					{#if moment.unixSeconds === null}
-						<dd class="text-dim">{moment.missing}</dd>
+						<dd class="text-faint">{moment.missing}</dd>
 					{:else}
 						<dd class="flex flex-col items-end">
-							<span class="text-default">{formatRelative(moment.unixSeconds, nowSeconds)}</span>
-							<span class="text-xs text-dim">{formatDateTime(moment.unixSeconds)}</span>
+							<span>{formatRelative(moment.unixSeconds, nowSeconds)}</span>
+							<span class="text-caption text-faint">{formatDateTime(moment.unixSeconds)}</span>
 						</dd>
 					{/if}
 				</div>
