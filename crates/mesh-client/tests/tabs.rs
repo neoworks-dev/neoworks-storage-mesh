@@ -16,6 +16,7 @@ use mesh_client::{NodeClient, NodeRequestError, upload};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::PieceId;
 use mesh_core::node_list::{CoordinatorList, ListedCoordinator, NodeSnapshot};
+use mesh_core::prices::PriceTable;
 use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{Token, TokenKind};
@@ -55,11 +56,13 @@ async fn start_with_account() -> (
             url: coordinator.clone(),
         }],
     };
-    // Fast rounds, so the nodes are measured, listed and priced at once.
+    // Fast rounds, so the nodes are measured, audited, listed and priced at
+    // once.
     let settings = CoordinatorSettings {
         publish_interval: Duration::from_millis(100),
         probe_interval: Duration::from_millis(100),
         speed_test_interval: Duration::from_millis(100),
+        audit_interval: Duration::from_millis(100),
         ..CoordinatorSettings::default()
     };
     tokio::spawn(mesh_coordinator::serve(listener, data, settings));
@@ -125,7 +128,8 @@ async fn register_all(coordinator: &str, nodes: &[TestNode]) {
     panic!("the coordinator did not price the nodes");
 }
 
-/// Whether the coordinator lists `count` nodes and has prices out.
+/// Whether the coordinator lists `count` nodes, has prices out and has
+/// audited every node enough for the price table to put it in a class.
 async fn all_priced(http: &reqwest::Client, coordinator: &str, count: usize) -> bool {
     let Ok(list) = http.get(format!("{coordinator}/node-list")).send().await else {
         return false;
@@ -136,9 +140,21 @@ async fn all_priced(http: &reqwest::Client, coordinator: &str, count: usize) -> 
     let Ok(snapshot) = serde_json::from_slice::<Signed<NodeSnapshot>>(&list) else {
         return false;
     };
-    let prices = http.get(format!("{coordinator}/prices")).send().await;
+    let Ok(prices) = http.get(format!("{coordinator}/prices")).send().await else {
+        return false;
+    };
+    let Ok(prices) = prices.bytes().await else {
+        return false;
+    };
+    let Ok(table) = serde_json::from_slice::<Signed<PriceTable>>(&prices) else {
+        return false;
+    };
     snapshot.body.nodes.len() == count
-        && prices.is_ok_and(|response| response.status() == StatusCode::OK)
+        && snapshot
+            .body
+            .nodes
+            .iter()
+            .all(|node| table.body.class_of(node).is_some())
 }
 
 #[tokio::test]

@@ -6,7 +6,8 @@
 //! audits its files: the node returns a few random segments with Merkle
 //! proofs, which only a node holding the bytes can do. The share of
 //! challenges a node passes goes into the node list, and it decides whether
-//! the node earns ([`crate::earnings`]).
+//! the node earns ([`crate::earnings`]) and whether it is in a price class
+//! ([`mesh_core::prices`]).
 //!
 //! Clients could report their own audits instead, but that would tell the
 //! coordinator which nodes hold whose pieces, and a client could lie about
@@ -16,7 +17,9 @@
 //! coordinator opens a tab with a paid token it signs for itself
 //! ([`TokenIssuer::mint_own`]), and the node's operator earns that token.
 //! A node that does not take the coordinator's tokens, or refuses the piece,
-//! is never audited, and a node never audited earns nothing.
+//! is never audited, and a node never audited earns nothing and is in no
+//! price class. A node that requires tokens charges the price its uptime and
+//! speed give it, audits aside, so that it can take the audit piece at all.
 //!
 //! A challenge the node fails to answer, for whatever reason, counts as
 //! failed. Otherwise a node that lost the piece could time out on purpose

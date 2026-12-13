@@ -1,11 +1,12 @@
 //! The coordinator auditing nodes with pieces of its own: nodes that keep
-//! them pass, nodes that lose them fail, and nodes that require tokens are
-//! paid with the coordinator's own.
+//! them pass, nodes that lose them fail and leave their price class, and
+//! nodes that require tokens are paid with the coordinator's own.
 
 use std::time::Duration;
 
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::node_list::NodeSnapshot;
+use mesh_core::prices::PriceTable;
 use mesh_core::signed::Signed;
 use mesh_node::{NodeData, NodeSettings, Registration, register};
 use reqwest::StatusCode;
@@ -76,6 +77,35 @@ async fn audit_share_where(coordinator: &str, wanted: impl Fn(u16) -> bool) -> u
     panic!("no snapshot with the audit share wanted was published");
 }
 
+/// Whether the price table puts the only node of the newest node list in a
+/// class, once that is `wanted`, within ten seconds.
+async fn in_a_class_where(coordinator: &str, wanted: bool) {
+    let http = reqwest::Client::new();
+    for _ in 0..100 {
+        let snapshot = http.get(format!("{coordinator}/node-list")).send().await;
+        let prices = http.get(format!("{coordinator}/prices")).send().await;
+        if let (Ok(snapshot), Ok(prices)) = (snapshot, prices) {
+            if snapshot.status() == StatusCode::OK && prices.status() == StatusCode::OK {
+                let snapshot: Signed<NodeSnapshot> =
+                    serde_json::from_slice(&snapshot.bytes().await.unwrap()).unwrap();
+                let table: Signed<PriceTable> =
+                    serde_json::from_slice(&prices.bytes().await.unwrap()).unwrap();
+                let in_a_class = snapshot
+                    .body
+                    .nodes
+                    .first()
+                    .and_then(|node| table.body.class_of(node))
+                    .is_some();
+                if in_a_class == wanted {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the node was not in a class: {wanted}");
+}
+
 #[tokio::test]
 async fn a_node_that_keeps_its_audit_piece_passes() {
     let (_coordinator_data, coordinator) = start_coordinator().await;
@@ -116,4 +146,17 @@ async fn a_node_that_loses_its_audit_piece_fails() {
 
     let share = audit_share_where(&coordinator, |share| share < 1000).await;
     assert!(share < 1000);
+}
+
+#[tokio::test]
+async fn a_node_that_loses_its_audit_piece_leaves_its_price_class() {
+    let (_coordinator_data, coordinator) = start_coordinator().await;
+    let node_data = start_registered_node(&coordinator, NodeSettings::default()).await;
+    in_a_class_where(&coordinator, true).await;
+
+    for entry in std::fs::read_dir(node_data.path().join("pieces")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+
+    in_a_class_where(&coordinator, false).await;
 }

@@ -43,7 +43,8 @@ impl OwnPrice {
 
     /// The node's price in tokens per TB and month, or `None` while the
     /// coordinator lists no price for it: it is not registered, not
-    /// reliable enough for any class, or the coordinator can't be reached.
+    /// reliable or fast enough for any class, or the coordinator can't be
+    /// reached. Audits do not count here, though they do for clients.
     pub(crate) async fn tokens_per_tb_month(&self) -> Option<u64> {
         // Held while looking up, so uploads arriving meanwhile wait for this
         // lookup instead of each starting their own.
@@ -77,7 +78,10 @@ impl OwnPrice {
             .nodes
             .iter()
             .find(|node| node.record.body.node_id == self.node_id)?;
-        table.body.price_of_node(listed)
+        // Not `price_of_node`: the coordinator audits this node by storing a
+        // piece against a tab, which needs a price before any audit passed.
+        let class = table.body.class_by_service(listed)?;
+        table.body.price_of(class)
     }
 
     async fn fetch<T: SignedBody>(&self, route: &str) -> Option<Signed<T>> {

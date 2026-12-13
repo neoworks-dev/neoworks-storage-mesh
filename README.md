@@ -47,8 +47,9 @@ can't call nodes that speak plain HTTP.
 
 Storage is paid in tokens worth 0.1 euro cents each, signed blind so that
 nodes and coordinators can't tell whose they are. Nodes never set prices:
-coordinators put each node in a class by its uptime and speed and move each
-class's price once a day by how full it is. Every account gets a free
+coordinators put each node in a class by its uptime and speed, leave out nodes
+that fail the coordinator's audits, and move each class's price once a day by
+how full it is. Every account gets a free
 allowance each month, which only the coordinator's own nodes take, and buys
 more. A node's operator earns what users pay the node, over the month and
 only while the node stays up and passes the coordinator's audits, and can

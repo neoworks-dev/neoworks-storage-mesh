@@ -1,7 +1,9 @@
 //! What storage costs on each node, in tokens.
 //!
 //! Nodes never set prices. Nodes fall into classes by what coordinators
-//! measured about them, and each class has one price. A coordinator works the
+//! measured about them (uptime, speed and the share of its audits a node
+//! passed), and each class has one price. A node that fails too many audits,
+//! or has not been audited, is in no class. A coordinator works the
 //! prices out once a day and signs them as a [`PriceTable`]:
 //!
 //! ```text
@@ -81,6 +83,11 @@ pub struct PriceTable {
     /// The Unix day the prices hold for: Unix seconds divided by
     /// [`DAY_SECONDS`].
     pub day: u64,
+    /// The least share of the coordinator's audits a node must have passed,
+    /// in thousandths, to be in any class. A node that answers checks but
+    /// lost its pieces would otherwise keep its class and its price. A node
+    /// not audited yet counts as below it, the same as for earnings.
+    pub min_audit_permille: u16,
     /// The classes from the most demanding to the least; a node belongs to
     /// the first one it meets.
     pub rules: Vec<ClassRule>,
@@ -96,10 +103,13 @@ impl PriceTable {
     /// nodes in the default 4 + 2 layout, which is what NeoWorks charges on
     /// its servers, and half and a quarter of that on slower ones. The
     /// thresholds and the lower prices are a starting guess that demand
-    /// corrects.
+    /// corrects. A node must have passed 95% of its audits, as it must to
+    /// earn, which with an audit an hour lets one lost to a network hiccup
+    /// pass and not two.
     pub fn starting(day: u64) -> Self {
         PriceTable {
             day,
+            min_audit_permille: 950,
             rules: vec![
                 ClassRule {
                     class: NodeClass::Fast,
@@ -135,8 +145,26 @@ impl PriceTable {
     }
 
     /// The class `node` belongs to, or `None` when it is not reliable enough
-    /// for any.
+    /// for any, or has not passed enough audits.
     pub fn class_of(&self, node: &ListedNode) -> Option<NodeClass> {
+        let passes_audits = node
+            .audit_pass_permille
+            .is_some_and(|permille| permille >= self.min_audit_permille);
+        if !passes_audits {
+            return None;
+        }
+        self.class_by_service(node)
+    }
+
+    /// The class `node` has by uptime and speed alone, whatever its audits.
+    ///
+    /// A node that requires tokens charges the price of this class, not
+    /// [`Self::price_of_node`]. The coordinator audits it by storing a piece against a tab, which the
+    /// node can only charge once it has a price; a node that had to pass an
+    /// audit to get one could never be audited, and a node that failed one
+    /// could never recover. Clients and the coordinator's repairs still use
+    /// [`Self::class_of`], so nobody places data on a node that fails audits.
+    pub fn class_by_service(&self, node: &ListedNode) -> Option<NodeClass> {
         let bits_per_second = node.bandwidth_bits_per_second.unwrap_or(0);
         self.rules
             .iter()
@@ -182,6 +210,7 @@ pub fn next_table(previous: &PriceTable, snapshot: &NodeSnapshot, day: u64) -> P
         .collect();
     PriceTable {
         day,
+        min_audit_permille: previous.min_audit_permille,
         rules: previous.rules.clone(),
         prices,
     }
@@ -249,7 +278,7 @@ mod tests {
         ListedNode {
             record: Signed::sign(&key, record),
             uptime_permille,
-            audit_pass_permille: None,
+            audit_pass_permille: Some(1_000),
             bandwidth_bits_per_second: bits_per_second,
             used_bytes: Some(used),
             takes_allowance: false,
@@ -286,6 +315,72 @@ mod tests {
             Some(NodeClass::Archive)
         );
         assert_eq!(table.class_of(&node(900, Some(2_000_000_000), 0)), None);
+    }
+
+    #[test]
+    fn a_node_that_fails_audits_or_was_never_audited_is_in_no_class() {
+        let table = PriceTable::starting(0);
+        let fast = node(1000, Some(2_000_000_000), 0);
+        let audited_as = |audit_pass_permille| ListedNode {
+            audit_pass_permille,
+            ..fast.clone()
+        };
+
+        assert_eq!(
+            table.class_of(&audited_as(Some(950))),
+            Some(NodeClass::Fast)
+        );
+        assert_eq!(table.class_of(&audited_as(Some(949))), None);
+        assert_eq!(table.class_of(&audited_as(None)), None);
+        assert_eq!(table.price_of_node(&audited_as(Some(0))), None);
+    }
+
+    #[test]
+    fn a_node_has_a_class_by_service_whatever_its_audits() {
+        let table = PriceTable::starting(0);
+        let failing = ListedNode {
+            audit_pass_permille: Some(0),
+            ..node(1000, Some(2_000_000_000), 0)
+        };
+        let unaudited = ListedNode {
+            audit_pass_permille: None,
+            ..failing.clone()
+        };
+
+        assert_eq!(table.class_by_service(&failing), Some(NodeClass::Fast));
+        assert_eq!(table.class_by_service(&unaudited), Some(NodeClass::Fast));
+        assert_eq!(table.class_by_service(&node(900, None, 0)), None);
+    }
+
+    #[test]
+    fn a_node_outside_every_class_does_not_count_toward_a_classs_use() {
+        let previous = PriceTable::starting(0);
+        let full_but_failing = ListedNode {
+            audit_pass_permille: Some(500),
+            ..node(1000, Some(2_000_000_000), 1_000)
+        };
+        let empty_and_passing = node(1000, Some(2_000_000_000), 0);
+
+        let next = next_table(
+            &previous,
+            &snapshot(vec![full_but_failing, empty_and_passing]),
+            1,
+        );
+
+        // Only the empty node counts, so the price falls.
+        assert_eq!(next.price_of(NodeClass::Fast), Some(5_066));
+    }
+
+    #[test]
+    fn the_next_table_keeps_the_audit_threshold() {
+        let previous = PriceTable {
+            min_audit_permille: 800,
+            ..PriceTable::starting(0)
+        };
+
+        let next = next_table(&previous, &snapshot(Vec::new()), 1);
+
+        assert_eq!(next.min_audit_permille, 800);
     }
 
     #[test]

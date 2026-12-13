@@ -80,7 +80,8 @@ pub struct ListedNode {
     /// day, in thousandths, or `None` when the coordinator could not audit
     /// it. The coordinator keeps a piece of its own on every node and asks
     /// for proofs of it, so a node that answers checks but threw its pieces
-    /// away shows here.
+    /// away shows here. A node needs enough of them to be in a price class
+    /// ([`crate::prices`]).
     pub audit_pass_permille: Option<u16>,
     /// The median of the node's recent speed tests, in bits per second, or
     /// `None` before its first one.

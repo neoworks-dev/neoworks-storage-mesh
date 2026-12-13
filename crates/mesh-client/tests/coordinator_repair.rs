@@ -44,7 +44,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// Settings that probe, publish and look for repairs every 100 ms, wait
+/// Settings that probe, publish, audit and look for repairs every 100 ms, wait
 /// `repair_delay` while a chunk has a spare piece, and share the chunks
 /// among `coordinators` if given.
 fn fast_settings(
@@ -56,6 +56,7 @@ fn fast_settings(
         probe_interval: Duration::from_millis(100),
         speed_test_interval: Duration::from_millis(100),
         repair_interval: Duration::from_millis(100),
+        audit_interval: Duration::from_millis(100),
         repair_delay,
         coordinators,
         ..CoordinatorSettings::default()
