@@ -49,10 +49,12 @@ jobs:
         working-directory: dashboard
     steps:
       - uses: actions/checkout@v5
-      # SvelteKit 3 needs Node.js 22.17 or later.
+      # SvelteKit 3 needs Node.js 22.17 or later, and `npm test` runs
+      # TypeScript test files directly, which Node strips the types from by
+      # default only since 22.18.
       - uses: actions/setup-node@v7
         with:
-          node-version: '22.17'
+          node-version: '22.18'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
       - run: npm ci
