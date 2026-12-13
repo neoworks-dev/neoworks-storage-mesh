@@ -128,7 +128,7 @@ impl SignedBody for NodeSnapshot {
 }
 
 /// The public key of a coordinator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CoordinatorKey(#[serde(with = "hex")] pub [u8; 32]);
 
 /// The coordinators whose snapshots a client accepts, and where each is

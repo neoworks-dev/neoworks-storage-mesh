@@ -7,8 +7,9 @@
 //! allowance. Per account, month and kind the coordinator counts how many
 //! tokens it signed, which is all it learns: the messages it signs are
 //! blinded, so it cannot tell later which token it issued to whom. Spending
-//! records the token's message, so no token is spent twice; a month's spent
-//! list is deleted once its tokens can no longer be spent.
+//! records the token's message and the node that spent it, so no token is
+//! spent twice but a node that asks again is told the same as the first time;
+//! a month's spent list is deleted once its tokens can no longer be spent.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use blind_rsa_signatures::{
     BlindMessage, DefaultRng, KeyPairSha384PSSRandomized, PublicKeySha384PSSRandomized,
     SecretKeySha384PSSRandomized,
 };
+use mesh_core::NodeId;
 use mesh_core::node_list::CoordinatorKey;
 use mesh_core::sign_in::normalize_email;
 use mesh_core::tokens::{HexBytes, Token, TokenKind};
@@ -54,7 +56,11 @@ pub enum IssueError {
 pub enum Spent {
     /// It was valid and is spent now.
     Now,
-    /// It was spent before.
+    /// The same node spent it before. The node is told it was spent now
+    /// again, since the other recorders may not have heard its first try, but
+    /// it earns nothing a second time.
+    Again,
+    /// Another node spent it before.
     Before,
     /// Another coordinator issued it, its month is over, or its signature
     /// does not hold.
@@ -88,6 +94,7 @@ impl TokenIssuer {
              CREATE TABLE IF NOT EXISTS spent (
                  month   INTEGER NOT NULL,
                  message BLOB NOT NULL,
+                 node_id TEXT NOT NULL,
                  PRIMARY KEY (month, message)
              );",
         )?;
@@ -256,8 +263,13 @@ impl TokenIssuer {
         Ok(())
     }
 
-    /// Spends `token` at `current_month`, once.
-    pub async fn spend(&self, token: &Token, current_month: u64) -> Result<Spent, IssueError> {
+    /// Spends `token` for the node `node_id` at `current_month`, once.
+    pub async fn spend(
+        &self,
+        token: &Token,
+        node_id: &NodeId,
+        current_month: u64,
+    ) -> Result<Spent, IssueError> {
         // Only the issuer keeps the spent list of its tokens. Recording
         // another coordinator's token here would let it be spent once at
         // each coordinator.
@@ -275,8 +287,8 @@ impl TokenIssuer {
             return Ok(Spent::Invalid);
         }
         let inserted = connection.execute(
-            "INSERT OR IGNORE INTO spent (month, message) VALUES (?1, ?2)",
-            params![token.month, token.message],
+            "INSERT OR IGNORE INTO spent (month, message, node_id) VALUES (?1, ?2, ?3)",
+            params![token.month, token.message, node_id.to_string()],
         )?;
         // Tokens of older months can no longer be spent, so neither can
         // their spent list say anything.
@@ -284,11 +296,20 @@ impl TokenIssuer {
             "DELETE FROM spent WHERE month + 1 < ?1",
             params![current_month],
         )?;
-        Ok(if inserted == 1 {
-            Spent::Now
-        } else {
-            Spent::Before
-        })
+        if inserted == 1 {
+            return Ok(Spent::Now);
+        }
+        let spent_by: String = connection.query_row(
+            "SELECT node_id FROM spent WHERE month = ?1 AND message = ?2",
+            params![token.month, token.message],
+            |row| row.get(0),
+        )?;
+        // A node whose answer was lost asks again. Telling it "before" would
+        // burn a token that only some of the recorders took.
+        if spent_by == node_id.to_string() {
+            return Ok(Spent::Again);
+        }
+        Ok(Spent::Before)
     }
 }
 
@@ -387,14 +408,39 @@ mod tests {
         (directory, issuer)
     }
 
+    fn node(byte: u8) -> NodeId {
+        NodeId::of(&[byte; 32])
+    }
+
     #[tokio::test]
     async fn own_tokens_name_this_coordinator_and_spend_once() {
         let (_directory, issuer) = issuer();
         let token = issuer.mint_own(7).await.unwrap();
 
         assert_eq!(token.issuer, OWN_KEY);
-        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Now);
-        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Before);
+        assert_eq!(issuer.spend(&token, &node(1), 7).await.unwrap(), Spent::Now);
+        assert_eq!(
+            issuer.spend(&token, &node(2), 7).await.unwrap(),
+            Spent::Before
+        );
+    }
+
+    #[tokio::test]
+    async fn the_node_that_spent_a_token_may_ask_again_without_spending_it_twice() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+
+        issuer.spend(&token, &node(1), 7).await.unwrap();
+
+        assert_eq!(
+            issuer.spend(&token, &node(1), 7).await.unwrap(),
+            Spent::Again
+        );
+        // Another node still finds it spent, whichever asked first.
+        assert_eq!(
+            issuer.spend(&token, &node(2), 7).await.unwrap(),
+            Spent::Before
+        );
     }
 
     #[tokio::test]
@@ -403,7 +449,10 @@ mod tests {
         let mut token = issuer.mint_own(7).await.unwrap();
         token.issuer = CoordinatorKey([2; 32]);
 
-        assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Invalid);
+        assert_eq!(
+            issuer.spend(&token, &node(1), 7).await.unwrap(),
+            Spent::Invalid
+        );
     }
 
     #[tokio::test]

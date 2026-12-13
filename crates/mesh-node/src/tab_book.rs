@@ -4,10 +4,16 @@
 //! The node does not record which pieces belong to which tab. A piece's lease
 //! already ends with the tab it was last stored or moved into, and once a
 //! tab ends, what it held does not matter any more.
+//!
+//! It does record which tokens it took. Coordinators tell a node that asks
+//! again about a token it spent that it was spent now, so that a spend whose
+//! answer was lost can be retried; so the node itself must refuse a token it
+//! already put on a tab, or one token would fill tabs without end.
 
 use std::path::Path;
 
 use mesh_core::tabs::TabResponse;
+use mesh_core::tokens::{Token, month_of};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::Mutex;
 
@@ -34,6 +40,12 @@ impl TabBook {
                  name                TEXT PRIMARY KEY,
                  balance_microtokens INTEGER NOT NULL,
                  expires_at          INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS claimed_tokens (
+                 issuer  BLOB NOT NULL,
+                 month   INTEGER NOT NULL,
+                 message BLOB NOT NULL,
+                 PRIMARY KEY (issuer, month, message)
              );",
         )?;
         Ok(TabBook {
@@ -113,9 +125,39 @@ impl TabBook {
         Ok(Ok(expires_at))
     }
 
-    /// Forgets the tabs that ended at or before `now`.
+    /// Claims `token` for a tab, once: `true` when it was not claimed
+    /// before, `false` when it was, which includes a claim still waiting on
+    /// the coordinators' answers.
+    pub async fn claim_token(&self, token: &Token) -> rusqlite::Result<bool> {
+        let connection = self.connection.lock().await;
+        let inserted = connection.execute(
+            "INSERT OR IGNORE INTO claimed_tokens (issuer, month, message) VALUES (?1, ?2, ?3)",
+            params![token.issuer.0, token.month, token.message],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// Gives up the claim on `token`, because the coordinators did not take
+    /// it, so that the same token can be offered again.
+    pub async fn release_token(&self, token: &Token) -> rusqlite::Result<()> {
+        let connection = self.connection.lock().await;
+        connection.execute(
+            "DELETE FROM claimed_tokens WHERE issuer = ?1 AND month = ?2 AND message = ?3",
+            params![token.issuer.0, token.month, token.message],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets the tabs that ended at or before `now`, and the claimed
+    /// tokens that can no longer be spent, which a coordinator refuses
+    /// anyway.
     pub async fn remove_ended(&self, now: u64) -> rusqlite::Result<usize> {
         let connection = self.connection.lock().await;
+        // A token is valid in its month and the next.
+        connection.execute(
+            "DELETE FROM claimed_tokens WHERE month + 1 < ?1",
+            params![month_of(now)],
+        )?;
         connection.execute(
             "DELETE FROM tab_balance WHERE expires_at <= ?1",
             params![now],
@@ -125,6 +167,9 @@ impl TabBook {
 
 #[cfg(test)]
 mod tests {
+    use mesh_core::node_list::CoordinatorKey;
+    use mesh_core::tokens::{MONTH_SECONDS, TokenKind};
+
     use super::*;
 
     fn book() -> (tempfile::TempDir, TabBook) {
@@ -155,6 +200,43 @@ mod tests {
 
         assert_eq!(tab.balance_microtokens, 200);
         assert_eq!(tab.expires_at, 1_000);
+    }
+
+    fn token(message: u8, month: u64) -> Token {
+        Token {
+            issuer: CoordinatorKey([1; 32]),
+            month,
+            kind: TokenKind::Paid,
+            message: [message; 32],
+            randomizer: [0; 32],
+            signature: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_is_claimed_once_until_it_is_released() {
+        let (_directory, book) = book();
+
+        assert!(book.claim_token(&token(1, 7)).await.unwrap());
+        assert!(!book.claim_token(&token(1, 7)).await.unwrap());
+        assert!(book.claim_token(&token(2, 7)).await.unwrap());
+
+        book.release_token(&token(1, 7)).await.unwrap();
+        assert!(book.claim_token(&token(1, 7)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn claims_of_tokens_that_cannot_be_spent_any_more_are_forgotten() {
+        let (_directory, book) = book();
+        book.claim_token(&token(1, 5)).await.unwrap();
+        book.claim_token(&token(2, 6)).await.unwrap();
+
+        // In month 7, tokens of month 6 are still valid and those of month 5
+        // are not.
+        book.remove_ended(7 * MONTH_SECONDS).await.unwrap();
+
+        assert!(book.claim_token(&token(1, 5)).await.unwrap());
+        assert!(!book.claim_token(&token(2, 6)).await.unwrap());
     }
 
     #[tokio::test]

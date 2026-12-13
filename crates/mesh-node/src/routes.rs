@@ -9,6 +9,7 @@
 //! maps them onto the [`PieceStore`] and the [`PointerStore`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -42,6 +43,10 @@ use crate::tab_book::TabBook;
 use crate::tab_routes;
 use crate::usage::{self, UsageCount};
 
+/// How long the node waits for a coordinator to answer a spend or a price
+/// lookup before it counts that coordinator as not answering.
+const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What every request handler needs.
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -62,7 +67,7 @@ pub(crate) struct Node {
     /// Signs the node's token spends, so the coordinator knows which node
     /// spent them.
     pub(crate) key: SigningKey,
-    /// For spending tokens at the coordinator.
+    /// For spending tokens at coordinators, with a timeout.
     pub(crate) http: reqwest::Client,
     pub(crate) speed_tests: Arc<SpeedTests>,
     pub(crate) usage: Arc<UsageCount>,
@@ -87,7 +92,14 @@ pub fn router(
         node_id: NodeId::of(&public_key),
         public_key,
     };
-    let http = reqwest::Client::new();
+    // A token is spent at three coordinators at once, and a hung one must not
+    // hold up an upload for longer than this.
+    let http = reqwest::Client::builder()
+        .timeout(COORDINATOR_TIMEOUT)
+        .build()
+        // A timeout is the only setting, so this fails exactly when
+        // `Client::new` would, which panics too: the TLS backend can't start.
+        .expect("an HTTP client with only a timeout set builds");
     let price = settings.require_tokens.as_ref().map(|tokens| {
         Arc::new(OwnPrice::new(
             tokens.price_coordinator.clone(),

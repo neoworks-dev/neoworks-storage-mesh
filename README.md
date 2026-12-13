@@ -53,6 +53,10 @@ allowance each month, which only the coordinator's own nodes take, and buys
 more. A node's operator earns what users pay the node, over the month and
 only while the node stays up and passes the coordinator's audits, and can
 spend it on storage of their own.
+Each token names the coordinator that issued it, and a node takes it once
+most of three coordinators say it was spent just now: the issuer and the two
+others that rank highest for the token. So paid tokens still work while their
+issuer is offline, and allowance tokens, which only the issuer takes, do not.
 Tokens can never be turned back into money. The issues track what comes
 next.
 

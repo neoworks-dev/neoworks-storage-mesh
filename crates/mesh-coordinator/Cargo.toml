@@ -34,3 +34,5 @@ x25519-dalek.workspace = true
 [dev-dependencies]
 mesh-node.workspace = true
 tempfile.workspace = true
+# Paused clocks, for tests of what depends on how long ago something was.
+tokio = { workspace = true, features = ["test-util"] }

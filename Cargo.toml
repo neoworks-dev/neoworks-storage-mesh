@@ -16,6 +16,14 @@ repository = "https://github.com/neoworks-dev/neoworks-storage-mesh"
 opt-level = 3
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
+# Every coordinator makes two 2048-bit RSA keys when it starts, which takes
+# tens of seconds unoptimized, and tests start several coordinators.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
 
 [workspace.dependencies]
 mesh-client = { path = "crates/mesh-client" }

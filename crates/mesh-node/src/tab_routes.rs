@@ -2,11 +2,14 @@
 //! requests.
 //!
 //! The node takes tokens on trust only after spending them at the
-//! coordinator that issued them, at the URL the node's coordinator list
-//! gives for it: a token that was forged, is from an ended month or was spent
-//! before comes back refused there, so the node needs no token keys itself.
-//! It signs each spend with its key, so the coordinator knows which node
-//! took the token.
+//! coordinators that record them, at the URLs the node's coordinator list
+//! gives: the issuer and the two others that rank highest for the token
+//! (`mesh_core::tokens::spend_recorders`). A token that was forged, is from an
+//! ended month or was spent before comes back refused, so the node needs no
+//! token keys itself. It takes the token once a majority of the recorders say
+//! it was spent now, so it is still taken while its issuer is offline. It
+//! signs each spend with its key, so the coordinators know which node took
+//! the token.
 //!
 //! Each token adds its value to the tab. A piece stored against the tab costs
 //! its size at the node's published price until the tab ends.
@@ -16,18 +19,26 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use futures::future::join_all;
+use mesh_core::node_list::{CoordinatorList, ListedCoordinator};
 use mesh_core::protocol::{BatchRenewRequest, BatchRenewResponse, MAX_BATCH_PIECES};
 use mesh_core::signed::Signed;
 use mesh_core::tabs::{
     MAX_TOKENS_PER_REQUEST, OpenTabRequest, TAB_PIECES_ROUTE, TAB_ROUTE, is_tab_name, storage_cost,
 };
 use mesh_core::tokens::{
-    MICROTOKENS_PER_TOKEN, MONTH_SECONDS, SPEND_ROUTE, SpendRequest, SpendResponse, Token,
+    MICROTOKENS_PER_TOKEN, MONTH_SECONDS, RECORD_ROUTE, SPEND_ROUTE, SpendRequest, SpendResponse,
+    Token, majority_of, spend_recorders,
 };
 
 use crate::clock::unix_now;
 use crate::routes::{Node, internal_error};
 use crate::tab_book::ChargeRefused;
+
+/// How many tokens of one request are spent at once. Each is asked of up to
+/// three coordinators, so this keeps a request of a thousand tokens from
+/// opening thousands of connections.
+const TOKENS_TAKEN_AT_ONCE: usize = 8;
 
 /// The tab routes.
 pub(crate) fn routes() -> Router<Node> {
@@ -57,16 +68,17 @@ async fn pay_tab(
     let Some(coordinators) = &node.token_coordinators else {
         return (StatusCode::NOT_FOUND, "this node takes no tokens").into_response();
     };
+    // A few at a time, so that a coordinator that does not answer holds up
+    // each token for the timeout only once per batch, not once per token.
     let mut paid = 0;
-    for token in &request.tokens {
-        // A coordinator off the list could sign tokens for itself and spend
-        // them at itself, so the node would store for nothing.
-        let Some(issuer_url) = coordinators.url_of(&token.issuer) else {
-            continue;
-        };
-        if spend(&node, issuer_url, token).await {
-            paid += 1;
-        }
+    for batch in request.tokens.chunks(TOKENS_TAKEN_AT_ONCE) {
+        let taken = join_all(
+            batch
+                .iter()
+                .map(|token| take_token(&node, coordinators, token)),
+        )
+        .await;
+        paid += taken.into_iter().filter(|&was_taken| was_taken).count() as u64;
     }
     if paid == 0 {
         return (
@@ -94,11 +106,48 @@ async fn pay_tab(
     }
 }
 
-/// Whether `token` was valid and is now spent at `coordinator`, its issuer,
-/// for this node. A token the coordinator could not be asked about counts as
-/// unpaid; the client keeps it and may try again.
-async fn spend(node: &Node, coordinator: &str, token: &Token) -> bool {
-    let url = format!("{}{SPEND_ROUTE}", coordinator.trim_end_matches('/'));
+/// Whether `token` is valid, unspent and now this node's, and so adds its
+/// value to a tab. A token that could not be taken counts as unpaid; the
+/// client keeps it and may try again.
+async fn take_token(node: &Node, coordinators: &CoordinatorList, token: &Token) -> bool {
+    // Coordinators answer "spent now" to a node that asks again about a token
+    // it spent, so that a lost answer can be retried. That is also what a
+    // client replaying a token it already paid this node with would get, so
+    // the node refuses those itself.
+    match node.tabs.claim_token(token).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            eprintln!("tabs: claiming a token: {error}");
+            return false;
+        }
+    }
+    if spend(node, coordinators, token).await {
+        return true;
+    }
+    // Not taken, so the client may offer it again, here or elsewhere.
+    if let Err(error) = node.tabs.release_token(token).await {
+        eprintln!("tabs: releasing a token: {error}");
+    }
+    false
+}
+
+/// Whether a majority of the coordinators that record `token`'s spend say it
+/// was spent now, for this node.
+///
+/// The issuer is asked at the route that credits earnings, the others at the
+/// route that only records. Every recorder is asked at once; one that does
+/// not answer in time counts as saying no, so a token is lost to no one
+/// while enough coordinators are down for a majority to be out of reach, and
+/// is taken once they are back.
+async fn spend(node: &Node, coordinators: &CoordinatorList, token: &Token) -> bool {
+    // A coordinator off the list could sign tokens for itself and spend them
+    // at itself, so the node would store for nothing: a token of an issuer
+    // that is not listed has no recorders.
+    let recorders = spend_recorders(token, coordinators);
+    if recorders.is_empty() {
+        return false;
+    }
     let request = SpendRequest {
         node_id: node.identity.node_id,
         token: token.clone(),
@@ -106,11 +155,34 @@ async fn spend(node: &Node, coordinator: &str, token: &Token) -> bool {
     // A request is plain integers and bytes, which always serialize.
     let body =
         serde_json::to_vec(&Signed::sign(&node.key, request)).expect("a spend request serializes");
+    let answers = join_all(
+        recorders
+            .iter()
+            .map(|recorder| ask_recorder(node, recorder, token, &body)),
+    )
+    .await;
+    let spent_now = answers.into_iter().filter(|&spent_now| spent_now).count();
+    spent_now >= majority_of(recorders.len())
+}
+
+/// Whether `recorder` answered that the spend in `body` was spent now.
+async fn ask_recorder(
+    node: &Node,
+    recorder: &ListedCoordinator,
+    token: &Token,
+    body: &[u8],
+) -> bool {
+    let route = if recorder.key == token.issuer {
+        SPEND_ROUTE
+    } else {
+        RECORD_ROUTE
+    };
+    let url = format!("{}{route}", recorder.url.trim_end_matches('/'));
     let Ok(response) = node
         .http
         .post(url)
         .header("content-type", "application/json")
-        .body(body)
+        .body(body.to_vec())
         .send()
         .await
     else {

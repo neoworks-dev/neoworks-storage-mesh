@@ -76,10 +76,23 @@ pub fn chunk_keepers<'list>(
     id: &[u8; 32],
     coordinators: &'list CoordinatorList,
 ) -> Vec<&'list ListedCoordinator> {
-    let mut ranked: Vec<&ListedCoordinator> = coordinators.coordinators.iter().collect();
+    highest_ranked(id, &coordinators.coordinators, KEEPERS_PER_CHUNK)
+}
+
+/// The `count` of `candidates` whose keys score highest with `id`, the
+/// highest first; fewer when there are fewer different keys. This is the
+/// ranking behind [`chunk_keepers`], for anything else that is shared among
+/// coordinators by the same rule, such as where a token's spend is recorded
+/// ([`crate::tokens::spend_recorders`]).
+pub fn highest_ranked<'list>(
+    id: &[u8; 32],
+    candidates: impl IntoIterator<Item = &'list ListedCoordinator>,
+    count: usize,
+) -> Vec<&'list ListedCoordinator> {
+    let mut ranked: Vec<&ListedCoordinator> = candidates.into_iter().collect();
     ranked.sort_by_key(|coordinator| std::cmp::Reverse(keeper_score(id, coordinator)));
     ranked.dedup_by_key(|coordinator| coordinator.key);
-    ranked.truncate(KEEPERS_PER_CHUNK);
+    ranked.truncate(count);
     ranked
 }
 

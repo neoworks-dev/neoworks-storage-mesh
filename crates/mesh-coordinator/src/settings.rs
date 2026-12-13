@@ -72,6 +72,10 @@ pub struct CoordinatorSettings {
     /// How long before its data runs out such an account gets the final
     /// warning.
     pub final_warning_before: Duration,
+    /// How long this coordinator waits before it looks in the mesh again for
+    /// a token key of another coordinator that it did not find, when
+    /// checking tokens it records spends of.
+    pub issuer_key_retry: Duration,
 }
 
 impl Default for CoordinatorSettings {
@@ -83,7 +87,11 @@ impl Default for CoordinatorSettings {
     /// hour; chunks looked over every five minutes, with an hour's wait while
     /// a spare is left, and every chunk kept; no tables to locate nodes in;
     /// warnings a week into the month and three days before the end, looked
-    /// for every hour.
+    /// for every hour; another coordinator's missing token key looked for
+    /// again after 30 seconds. The issuer files its keys with every snapshot,
+    /// so a key not found now is usually there within the hour, and 30
+    /// seconds keeps a stream of bad tokens from making a read of the mesh
+    /// each while a new month's tokens wait only briefly.
     fn default() -> Self {
         CoordinatorSettings {
             probe_interval: Duration::from_secs(5 * 60),
@@ -107,6 +115,7 @@ impl Default for CoordinatorSettings {
             warning_interval: Duration::from_secs(60 * 60),
             first_warning_after: Duration::from_secs(7 * 24 * 60 * 60),
             final_warning_before: Duration::from_secs(3 * 24 * 60 * 60),
+            issuer_key_retry: Duration::from_secs(30),
         }
     }
 }

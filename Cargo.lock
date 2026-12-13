@@ -1406,6 +1406,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
+ "futures",
  "getrandom 0.4.3",
  "hex",
  "hmac 0.12.1",

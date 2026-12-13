@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_core::NodeId;
 use mesh_core::earnings::{OPERATOR_ROUTE, OperatorClaim};
-use mesh_core::node_list::{CoordinatorList, NodeRecord};
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList, NodeRecord};
 use mesh_core::prices::PRICES_ROUTE;
 use mesh_core::protocol::{NODE_LIST_ROUTE, REGISTER_ROUTE};
 use mesh_core::signed::{Signed, SigningKey};
@@ -25,6 +25,7 @@ use crate::chunk_routes;
 use crate::clock::unix_now;
 use crate::earnings::{Earnings, Linked};
 use crate::gateway;
+use crate::issuer_keys::IssuerKeys;
 use crate::mailbox_key_routes;
 use crate::mailbox_keys::MailboxKeys;
 use crate::price_book::LatestPrices;
@@ -33,6 +34,7 @@ use crate::publish::LatestSnapshot;
 use crate::registry::{Registered, Registry};
 use crate::sign_in_limits::FailedSignIns;
 use crate::sign_in_routes;
+use crate::spend_records::SpendRecords;
 use crate::token_issuer::TokenIssuer;
 use crate::token_routes;
 
@@ -44,11 +46,16 @@ pub struct Coordinator {
     pub accounts: Arc<Accounts>,
     pub chunks: Arc<ChunkBook>,
     /// All coordinators, when there are several, among which this one keeps
-    /// only the chunks it is a keeper of.
-    pub chunk_owners: Option<Arc<CoordinatorList>>,
+    /// only the chunks it is a keeper of and records only the spends it is a
+    /// recorder of.
+    pub coordinators: Option<Arc<CoordinatorList>>,
     pub failed_sign_ins: Arc<Mutex<FailedSignIns>>,
     pub mailbox_keys: Arc<MailboxKeys>,
     pub tokens: Arc<TokenIssuer>,
+    /// Spends recorded for tokens that other coordinators issued.
+    pub spend_records: Arc<SpendRecords>,
+    /// Those coordinators' token keys, read from the mesh.
+    pub issuer_keys: Arc<IssuerKeys>,
     /// The coordinator's key, which signs token keys and mailbox keys.
     pub key: SigningKey,
     pub latest: Arc<LatestSnapshot>,
@@ -63,6 +70,13 @@ pub struct Coordinator {
     pub monthly_allowance: u64,
     /// The nodes the coordinator runs, which take allowance tokens.
     pub own_nodes: Arc<Vec<NodeId>>,
+}
+
+impl Coordinator {
+    /// The coordinator's own key, as it appears on coordinator lists.
+    pub fn own_key(&self) -> CoordinatorKey {
+        CoordinatorKey(self.key.verifying_key().to_bytes())
+    }
 }
 
 /// The router of `coordinator`.

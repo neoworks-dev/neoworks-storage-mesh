@@ -25,6 +25,9 @@
 //! the month, for as long as the node stays up. With every snapshot it files
 //! its token keys in the mesh as a signed pointer under its own key
 //! ([`token_key_pointer`]), so its tokens can be checked while it is offline.
+//! With several coordinators, each spend is also recorded at two others,
+//! which check the token against the issuer's keys from the mesh
+//! ([`issuer_keys`]) and keep the node's signed request ([`spend_records`]).
 //! An account that stops taking
 //! tokens gets warned by email before its data expires. Accounts also file
 //! their mailbox key here, so others can look it up by email. Web pages,
@@ -43,6 +46,7 @@ mod coordinator_key;
 mod earnings;
 mod expiry_warnings;
 mod gateway;
+mod issuer_keys;
 mod locate;
 mod mailbox_key_routes;
 mod mailbox_keys;
@@ -57,6 +61,7 @@ mod settings;
 mod sign_in_limits;
 mod sign_in_routes;
 mod speed_test;
+mod spend_records;
 mod token_issuer;
 mod token_key_pointer;
 mod token_routes;
@@ -82,6 +87,7 @@ use crate::audits::Auditor;
 use crate::chunk_book::ChunkBook;
 use crate::earnings::Earnings;
 use crate::expiry_warnings::ExpiryWarnings;
+use crate::issuer_keys::IssuerKeys;
 use crate::locate::Locator;
 use crate::mailbox_keys::MailboxKeys;
 use crate::measurements::Measurements;
@@ -90,6 +96,7 @@ use crate::registry::Registry;
 use crate::repairs::Repairer;
 use crate::routes::Coordinator;
 use crate::sign_in_limits::FailedSignIns;
+use crate::spend_records::SpendRecords;
 use crate::token_issuer::TokenIssuer;
 use crate::token_key_pointer::TokenKeyPublisher;
 
@@ -113,6 +120,7 @@ const GATEWAY_TIMEOUT: Duration = Duration::from_secs(60);
 /// <data>/accounts.sqlite3      what checking a sign-in needs
 /// <data>/mailbox_keys.sqlite3  mailbox public keys by email
 /// <data>/tokens.sqlite3        token keys, issued counts, spent tokens
+/// <data>/spend_records.sqlite3 spends recorded for other coordinators' tokens
 /// <data>/warnings.sqlite3      expiry warnings sent
 /// <data>/outbox/               warning emails for the mail tool to send
 /// ```
@@ -126,6 +134,7 @@ pub struct CoordinatorData {
     accounts: Accounts,
     mailbox_keys: MailboxKeys,
     tokens: TokenIssuer,
+    spend_records: SpendRecords,
     warnings: ExpiryWarnings,
     key: SigningKey,
 }
@@ -165,6 +174,7 @@ impl CoordinatorData {
             accounts: Accounts::open(directory, fake_salt_key)?,
             mailbox_keys: MailboxKeys::open(directory, fake_mailbox_key_secret)?,
             tokens: TokenIssuer::open(directory, CoordinatorKey(key.verifying_key().to_bytes()))?,
+            spend_records: SpendRecords::open(directory)?,
             warnings: ExpiryWarnings::open(directory).map_err(OpenError::Warnings)?,
             key,
         })
@@ -220,7 +230,7 @@ pub async fn serve(
     let latest = Arc::new(RwLock::new(None));
     let prices = Arc::new(RwLock::new(None));
     let chunks = Arc::new(data.chunks);
-    let chunk_owners = settings.coordinators.clone().map(Arc::new);
+    let coordinators = settings.coordinators.clone().map(Arc::new);
     let repairer = Repairer {
         client: NodeClient::new().map_err(std::io::Error::other)?,
         registry: registry.clone(),
@@ -230,7 +240,7 @@ pub async fn serve(
         latest: latest.clone(),
         prices: prices.clone(),
         own_key: CoordinatorKey(data.key.verifying_key().to_bytes()),
-        coordinators: chunk_owners.clone(),
+        coordinators: coordinators.clone(),
         unreachable_since: Mutex::new(HashMap::new()),
     };
     let token_keys = TokenKeyPublisher {
@@ -243,10 +253,17 @@ pub async fn serve(
         earnings: earnings.clone(),
         accounts: Arc::new(data.accounts),
         chunks,
-        chunk_owners,
+        coordinators,
         failed_sign_ins: Arc::new(Mutex::new(FailedSignIns::new())),
         mailbox_keys: Arc::new(data.mailbox_keys),
         tokens: tokens.clone(),
+        spend_records: Arc::new(data.spend_records),
+        issuer_keys: Arc::new(IssuerKeys::new(
+            NodeClient::new().map_err(std::io::Error::other)?,
+            latest.clone(),
+            CoordinatorKey(data.key.verifying_key().to_bytes()),
+            settings.issuer_key_retry,
+        )),
         key: data.key.clone(),
         latest: latest.clone(),
         prices: prices.clone(),

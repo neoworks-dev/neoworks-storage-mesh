@@ -48,7 +48,7 @@ async fn register(
 /// `registration` names. Other coordinators' chunks are refused, so each
 /// chunk is kept, and repaired, by its two keepers only.
 fn is_responsible(coordinator: &Coordinator, registration: &ChunkRegistration) -> bool {
-    let Some(coordinators) = &coordinator.chunk_owners else {
+    let Some(coordinators) = &coordinator.coordinators else {
         return true;
     };
     let id = chunk_id(registration.pieces.iter().map(|piece| &piece.id));
