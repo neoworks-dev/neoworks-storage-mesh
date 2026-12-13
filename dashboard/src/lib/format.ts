@@ -7,6 +7,8 @@
  * the browser's language is.
  */
 
+import type { NodeClass } from './api.ts';
+
 const LOCALE = 'en';
 
 /** Bytes in a GB, as `--capacity-gb` counts. */
@@ -136,6 +138,25 @@ export function percentOf(part: number, whole: number): number {
 		return 0;
 	}
 	return Math.min(100, (part / whole) * 100);
+}
+
+/** An amount of space split for a form: a number and the unit it reads best in. */
+export interface SpaceAmount {
+	amount: number;
+	unit: 'GB' | 'TB';
+}
+
+/** Bytes as a number of TB when there is at least one, otherwise of GB, to three decimals. */
+export function splitIntoUnit(bytes: number): SpaceAmount {
+	if (bytes >= BYTES_PER_TB) {
+		return { amount: Math.round((bytes / BYTES_PER_TB) * 1000) / 1000, unit: 'TB' };
+	}
+	return { amount: Math.round((bytes / BYTES_PER_GB) * 1000) / 1000, unit: 'GB' };
+}
+
+/** A price class by name: `Archive`, `Standard` or `Fast`. */
+export function formatClass(nodeClass: NodeClass): string {
+	return nodeClass.charAt(0).toUpperCase() + nodeClass.slice(1);
 }
 
 /** The bytes of an amount in GB or TB, rounded to whole bytes. */

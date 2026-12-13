@@ -176,6 +176,29 @@ code {
 	background: var(--warning);
 }
 
+/* A bar for something under way whose end is not known: a block sliding along. */
+.bar.indeterminate .bar-fill {
+	width: 35%;
+	animation: slide 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes slide {
+	from {
+		margin-left: 0;
+	}
+	to {
+		margin-left: 65%;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.bar.indeterminate .bar-fill {
+		width: 100%;
+		animation: none;
+		opacity: 0.5;
+	}
+}
+
 .bar-legend {
 	display: flex;
 	flex-wrap: wrap;

@@ -5,11 +5,13 @@ import {
 	bytesFromUnit,
 	formatBitsPerSecond,
 	formatBytes,
+	formatClass,
 	formatEuros,
 	formatPricePerTb,
 	formatUptime,
 	formatWait,
-	percentOf
+	percentOf,
+	splitIntoUnit
 } from './format.ts';
 
 test('sizes use decimal units with about three significant digits', () => {
@@ -56,6 +58,18 @@ test('a bar is never past full and never divides by zero', () => {
 	assert.equal(percentOf(25, 100), 25);
 	assert.equal(percentOf(120, 100), 100);
 	assert.equal(percentOf(5, 0), 0);
+});
+
+test('classes are named with a capital', () => {
+	assert.equal(formatClass('archive'), 'Archive');
+	assert.equal(formatClass('fast'), 'Fast');
+});
+
+test('space is split into the unit it reads best in', () => {
+	assert.deepEqual(splitIntoUnit(500_000_000_000), { amount: 500, unit: 'GB' });
+	assert.deepEqual(splitIntoUnit(1_000_000_000_000), { amount: 1, unit: 'TB' });
+	assert.deepEqual(splitIntoUnit(2_500_000_000_000), { amount: 2.5, unit: 'TB' });
+	assert.deepEqual(splitIntoUnit(999_000_000_000), { amount: 999, unit: 'GB' });
 });
 
 test('space typed in GB or TB becomes whole bytes', () => {

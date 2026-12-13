@@ -218,7 +218,7 @@ async function readErrorMessage(response: Response): Promise<string> {
 }
 
 /** Sends the person to the login page and has every page ask for its session again. */
-async function goToLogin(): Promise<void> {
+export async function goToLogin(): Promise<void> {
 	await goto(resolve('/(auth)/login'), { invalidateAll: true });
 }
 

@@ -2,7 +2,9 @@
 	/** Overview: how much space the node offers and uses, and how to change it. */
 	import { onMount } from 'svelte';
 
+	import { resolve } from '$app/paths';
 	import {
+		getOnboarding,
 		getSettings,
 		getStatus,
 		updateSettings,
@@ -11,13 +13,12 @@
 	} from '#lib/api.ts';
 	import { describeFailure } from '#lib/failure.ts';
 	import {
-		BYTES_PER_GB,
-		BYTES_PER_TB,
 		bytesFromUnit,
 		formatBytes,
 		formatCount,
 		formatUptime,
-		percentOf
+		percentOf,
+		splitIntoUnit
 	} from '#lib/format.ts';
 
 	/** A bar this full or fuller is shown in the warning colour. */
@@ -26,6 +27,7 @@
 	let status = $state<NodeStatus | null>(null);
 	let settings = $state<OperatorSettings | null>(null);
 	let loadError = $state<string | null>(null);
+	let setupUnfinished = $state(false);
 
 	let amount = $state<number | null>(null);
 	let unit = $state<'GB' | 'TB'>('GB');
@@ -38,6 +40,12 @@
 	);
 
 	onMount(async () => {
+		// The notice about setup is a nicety. If the node cannot answer it, the
+		// Overview shows without it rather than failing.
+		getOnboarding()
+			.then((onboarding) => (setupUnfinished = onboarding.next_step !== null))
+			.catch(() => {});
+
 		try {
 			[status, settings] = await Promise.all([getStatus(), getSettings()]);
 		} catch (caught) {
@@ -54,13 +62,7 @@
 			unit = 'GB';
 			return;
 		}
-		if (capacityBytes >= BYTES_PER_TB) {
-			unit = 'TB';
-			amount = Math.round((capacityBytes / BYTES_PER_TB) * 1000) / 1000;
-			return;
-		}
-		unit = 'GB';
-		amount = Math.round((capacityBytes / BYTES_PER_GB) * 1000) / 1000;
+		({ amount, unit } = splitIntoUnit(capacityBytes));
 	}
 
 	async function save(event: SubmitEvent) {
@@ -97,6 +99,13 @@
 		<h1>Overview</h1>
 		<p class="muted">What your node stores and how long it has been up.</p>
 	</div>
+
+	{#if setupUnfinished}
+		<p class="notice warning" role="status">
+			This node is not fully set up yet.
+			<a href={resolve('/(app)/onboarding')}>Finish setting it up</a>.
+		</p>
+	{/if}
 
 	{#if loadError !== null}
 		<p class="notice error" role="alert">{loadError}</p>
