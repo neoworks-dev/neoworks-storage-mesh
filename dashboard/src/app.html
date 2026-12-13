@@ -5,6 +5,13 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="light dark" />
 		<title>Node dashboard</title>
+		<script>
+			// The design system is dark unless `data-theme` says light, so follow
+			// the browser's setting before the first paint.
+			if (matchMedia('(prefers-color-scheme: light)').matches) {
+				document.documentElement.dataset.theme = 'light';
+			}
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="off">

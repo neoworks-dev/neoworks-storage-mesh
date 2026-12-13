@@ -1,9 +1,12 @@
 <script lang="ts">
+	import { Button } from '@neoworks-dev/ui';
+
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS, setUp } from '#lib/api.ts';
 	import Countdown from '#lib/Countdown.svelte';
 	import { describeFailure } from '#lib/failure.ts';
+	import TextField from '#lib/TextField.svelte';
 
 	let setupCode = $state('');
 	let password = $state('');
@@ -16,13 +19,13 @@
 	function passwordProblem(): string | null {
 		// The node counts characters, not bytes, so count code points too.
 		if ([...password].length < MIN_PASSWORD_CHARS) {
-			return `The password needs at least ${MIN_PASSWORD_CHARS} characters.`;
+			return `Use at least ${MIN_PASSWORD_CHARS} characters.`;
 		}
 		if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
-			return `The password can be at most ${MAX_PASSWORD_BYTES} bytes long.`;
+			return `Use at most ${MAX_PASSWORD_BYTES} bytes.`;
 		}
 		if (password !== passwordAgain) {
-			return 'The two passwords differ.';
+			return 'The passwords differ.';
 		}
 		return null;
 	}
@@ -52,49 +55,43 @@
 	<title>Set up · Node dashboard</title>
 </svelte:head>
 
-<div class="card">
-	<h1>Set up your node</h1>
-	<p class="muted">
-		The node printed a one-time setup code in its log when it first started, and kept it in
-		<code>dashboard_setup_code</code> in its data directory. Enter it here and choose a password for
-		this dashboard.
-	</p>
+<h1 class="text-xl font-semibold text-default">Set up your node</h1>
 
-	<form onsubmit={submit}>
-		<label>
-			Setup code
-			<input
-				type="text"
-				bind:value={setupCode}
-				autocomplete="off"
-				autocapitalize="off"
-				spellcheck="false"
-				required
-			/>
-		</label>
+<form onsubmit={submit} class="flex flex-col gap-4">
+	<TextField
+		label="Setup code"
+		supportingText="Printed in the node's log"
+		bind:value={setupCode}
+		autocomplete="off"
+		autocapitalize="off"
+		spellcheck="false"
+		required
+	/>
+	<TextField
+		label="New password"
+		type="password"
+		bind:value={password}
+		autocomplete="new-password"
+		required
+	/>
+	<TextField
+		label="Repeat password"
+		type="password"
+		bind:value={passwordAgain}
+		autocomplete="new-password"
+		required
+	/>
 
-		<label>
-			New password
-			<input type="password" bind:value={password} autocomplete="new-password" required />
-			<span class="hint">At least {MIN_PASSWORD_CHARS} characters.</span>
-		</label>
+	{#if waitUntil !== null}
+		<p class="text-sm text-amber" role="alert">
+			Too many attempts. Try again in
+			<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
+		</p>
+	{:else if errorMessage !== null}
+		<p class="text-sm text-red" role="alert">{errorMessage}</p>
+	{/if}
 
-		<label>
-			New password again
-			<input type="password" bind:value={passwordAgain} autocomplete="new-password" required />
-		</label>
-
-		{#if waitUntil !== null}
-			<p class="notice warning" role="alert">
-				Too many wrong attempts. You can try again in
-				<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
-			</p>
-		{:else if errorMessage !== null}
-			<p class="notice error" role="alert">{errorMessage}</p>
-		{/if}
-
-		<button type="submit" disabled={busy || waitUntil !== null}>
-			{busy ? 'Setting up…' : 'Set password'}
-		</button>
-	</form>
-</div>
+	<Button type="submit" variant="primary" full disabled={busy || waitUntil !== null}>
+		{busy ? 'Setting up…' : 'Set up'}
+	</Button>
+</form>

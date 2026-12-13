@@ -1,5 +1,13 @@
 <script lang="ts">
-	/** The frame of every page after sign-in: the title, the sections and sign-out. */
+	/** The frame of every page after sign-in: sign-out on top, the sections in a bar below. */
+	import { Button, NavBar, type NavItem } from '@neoworks-dev/ui';
+	import ChartBarIcon from 'phosphor-svelte/lib/ChartBarIcon';
+	import CoinsIcon from 'phosphor-svelte/lib/CoinsIcon';
+	import HouseIcon from 'phosphor-svelte/lib/HouseIcon';
+	import RocketIcon from 'phosphor-svelte/lib/RocketIcon';
+	import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
+	import UserIcon from 'phosphor-svelte/lib/UserIcon';
+
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -8,29 +16,16 @@
 
 	let { children } = $props();
 
-	const sections = [
-		{ id: '/(app)', label: 'Overview' },
-		{ id: '/(app)/onboarding', label: 'Onboarding' },
-		{ id: '/(app)/earnings', label: 'Earnings' },
-		{ id: '/(app)/activity', label: 'Activity' },
-		{ id: '/(app)/account', label: 'Account' }
-	] as const;
+	const sections: NavItem[] = [
+		{ label: 'Overview', href: resolve('/(app)'), icon: HouseIcon },
+		{ label: 'Onboarding', href: resolve('/(app)/onboarding'), icon: RocketIcon },
+		{ label: 'Earnings', href: resolve('/(app)/earnings'), icon: CoinsIcon },
+		{ label: 'Activity', href: resolve('/(app)/activity'), icon: ChartBarIcon },
+		{ label: 'Account', href: resolve('/(app)/account'), icon: UserIcon }
+	];
 
-	let sectionBar = $state<HTMLElement | null>(null);
 	let signingOut = $state(false);
 	let signOutError = $state<string | null>(null);
-
-	// The bar scrolls sideways on a phone and opens scrolled to the left, so
-	// the current section could sit out of view. Reading the route id makes
-	// this run again whenever the page changes. `block: 'nearest'` keeps the
-	// page itself from scrolling up or down.
-	$effect(() => {
-		// The id is read only to subscribe to it, as the effect has no other
-		// dependency on the route.
-		void page.route.id;
-		const currentLink = sectionBar?.querySelector('a[aria-current="page"]');
-		currentLink?.scrollIntoView({ block: 'nearest', inline: 'center' });
-	});
 
 	async function signOut() {
 		signingOut = true;
@@ -49,92 +44,24 @@
 	}
 </script>
 
-<div class="shell">
-	<header>
-		<div class="header-row">
-			<span class="brand">Node dashboard</span>
-			<button type="button" class="secondary" onclick={signOut} disabled={signingOut}>
-				Sign out
-			</button>
-		</div>
-		{#if signOutError !== null}
-			<p class="notice error" role="alert">Could not sign out. {signOutError}</p>
-		{/if}
-		<nav aria-label="Sections" bind:this={sectionBar}>
-			{#each sections as section (section.id)}
-				<a
-					href={resolve(section.id)}
-					aria-current={page.route.id === section.id ? 'page' : undefined}
-				>
-					{section.label}
-				</a>
-			{/each}
-		</nav>
+<div class="mx-auto flex min-h-dvh w-full max-w-3xl flex-col gap-4 px-4 pt-3 pb-28">
+	<header class="flex items-center justify-between gap-3">
+		<span class="text-sm font-medium text-muted">Node dashboard</span>
+		<Button variant="ghost" size="sm" icon={SignOutIcon} onclick={signOut} disabled={signingOut}>
+			Sign out
+		</Button>
 	</header>
+	{#if signOutError !== null}
+		<p class="text-sm text-red" role="alert">Could not sign out. {signOutError}</p>
+	{/if}
 
-	<main>
+	<!-- `legacy` carries the old page styles for the pages not yet built from the design system. -->
+	<main class="legacy">
 		{@render children()}
 	</main>
 </div>
 
-<style>
-	.shell {
-		max-width: 48rem;
-		margin: 0 auto;
-		padding: 1rem 1rem 3rem;
-		display: flex;
-		flex-direction: column;
-		gap: 1.5rem;
-	}
-
-	header {
-		display: flex;
-		flex-direction: column;
-		gap: 0.75rem;
-	}
-
-	.header-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 1rem;
-	}
-
-	.brand {
-		font-weight: 700;
-		font-size: 1.1rem;
-	}
-
-	.header-row button {
-		padding: 0.4rem 0.8rem;
-		font-size: 0.9rem;
-	}
-
-	/* On a phone the sections scroll sideways instead of wrapping. */
-	nav {
-		display: flex;
-		gap: 0.25rem;
-		overflow-x: auto;
-		border-bottom: 1px solid var(--border);
-		scrollbar-width: none;
-	}
-
-	nav a {
-		flex: none;
-		padding: 0.6rem 0.8rem;
-		color: var(--muted);
-		text-decoration: none;
-		font-weight: 500;
-		border-bottom: 2px solid transparent;
-		margin-bottom: -1px;
-	}
-
-	nav a:hover {
-		color: var(--text);
-	}
-
-	nav a[aria-current='page'] {
-		color: var(--accent);
-		border-bottom-color: var(--accent);
-	}
-</style>
+<!-- Fixed to the bottom on every screen size; on a wide screen the bar stays a centred pill. -->
+<div class="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-xl">
+	<NavBar items={sections} current={page.url.pathname} />
+</div>

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { Button, Card } from '@neoworks-dev/ui';
+
 	import { page } from '$app/state';
 </script>
 
@@ -6,18 +8,12 @@
 	<title>Node dashboard</title>
 </svelte:head>
 
-<main class="error-page">
-	<div class="card">
-		<h1>The dashboard cannot load</h1>
-		<p>{page.error?.message ?? 'Something went wrong.'}</p>
-		<button type="button" onclick={() => location.reload()}>Try again</button>
-	</div>
+<main class="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center p-4">
+	<Card surface="elevated" padding="lg">
+		<div class="flex flex-col gap-5">
+			<h1 class="text-xl font-semibold text-default">The dashboard cannot load</h1>
+			<p class="text-sm text-muted">{page.error?.message ?? 'Something went wrong.'}</p>
+			<Button variant="primary" full onclick={() => location.reload()}>Try again</Button>
+		</div>
+	</Card>
 </main>
-
-<style>
-	.error-page {
-		max-width: 28rem;
-		margin: 0 auto;
-		padding: 3rem 1rem;
-	}
-</style>

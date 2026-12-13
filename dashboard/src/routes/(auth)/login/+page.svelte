@@ -1,9 +1,12 @@
 <script lang="ts">
+	import { Button } from '@neoworks-dev/ui';
+
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { logIn } from '#lib/api.ts';
 	import Countdown from '#lib/Countdown.svelte';
 	import { describeFailure } from '#lib/failure.ts';
+	import TextField from '#lib/TextField.svelte';
 
 	let password = $state('');
 	let busy = $state(false);
@@ -31,27 +34,27 @@
 	<title>Sign in · Node dashboard</title>
 </svelte:head>
 
-<div class="card">
-	<h1>Sign in</h1>
-	<p class="muted">Enter the password you chose for this node's dashboard.</p>
+<h1 class="text-xl font-semibold text-default">Sign in</h1>
 
-	<form onsubmit={submit}>
-		<label>
-			Password
-			<input type="password" bind:value={password} autocomplete="current-password" required />
-		</label>
+<form onsubmit={submit} class="flex flex-col gap-4">
+	<TextField
+		label="Password"
+		type="password"
+		bind:value={password}
+		autocomplete="current-password"
+		required
+	/>
 
-		{#if waitUntil !== null}
-			<p class="notice warning" role="alert">
-				Too many wrong attempts. You can try again in
-				<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
-			</p>
-		{:else if errorMessage !== null}
-			<p class="notice error" role="alert">{errorMessage}</p>
-		{/if}
+	{#if waitUntil !== null}
+		<p class="text-sm text-amber" role="alert">
+			Too many attempts. Try again in
+			<Countdown until={waitUntil} ondone={() => (waitUntil = null)} />.
+		</p>
+	{:else if errorMessage !== null}
+		<p class="text-sm text-red" role="alert">{errorMessage}</p>
+	{/if}
 
-		<button type="submit" disabled={busy || waitUntil !== null}>
-			{busy ? 'Signing in…' : 'Sign in'}
-		</button>
-	</form>
-</div>
+	<Button type="submit" variant="primary" full disabled={busy || waitUntil !== null}>
+		{busy ? 'Signing in…' : 'Sign in'}
+	</Button>
+</form>
