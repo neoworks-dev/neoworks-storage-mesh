@@ -4,6 +4,8 @@
 	 * of the account's index. The node only reads, so this is status and
 	 * nothing here changes the account.
 	 */
+	import { Card } from '@neoworks-dev/ui';
+
 	import type { AccountFiles } from '../api.ts';
 	import {
 		formatBytes,
@@ -12,62 +14,47 @@
 		formatRelative,
 		formatSpan
 	} from '../format.ts';
+	import Figure from '../status/Figure.svelte';
 
 	let { files, readAt }: { files: AccountFiles; readAt: number | null } = $props();
 
 	let nowSeconds = Math.floor(Date.now() / 1000);
 
-	/** A moment as the date and, in brackets, how long ago or far off it is. */
-	function describeMoment(unixSeconds: number): string {
-		return `${formatDateTime(unixSeconds)} (${formatRelative(unixSeconds, nowSeconds)})`;
-	}
+	/** The moments listed under the figures, each with a fallback for when it has not happened. */
+	let moments = $derived([
+		{ label: 'Next renewal', unixSeconds: files.earliest_renew_by, missing: 'No files' },
+		{ label: 'Index changed', unixSeconds: files.index_changed_at, missing: 'Nothing saved' },
+		{ label: 'Last read', unixSeconds: readAt, missing: 'Not yet' }
+	]);
 </script>
 
-<section class="card" aria-labelledby="files-heading">
-	<h2 id="files-heading">Files in the mesh</h2>
+<Card surface="elevated" padding="lg">
+	<div class="flex flex-col gap-5">
+		<div class="grid grid-cols-3 gap-3">
+			<Figure value={formatCount(files.file_count)} label="Files" />
+			<Figure value={formatBytes(files.total_bytes)} label="Total size" />
+			<Figure
+				value={formatCount(files.files_at_risk)}
+				label="At risk"
+				detail="Due within {formatSpan(files.risk_window_seconds)}"
+				tone={files.files_at_risk > 0 ? 'amber' : 'default'}
+			/>
+		</div>
 
-	<dl class="facts">
-		<div>
-			<dt>Files</dt>
-			<dd>{formatCount(files.file_count)}</dd>
-		</div>
-		<div>
-			<dt>Total size</dt>
-			<dd>{formatBytes(files.total_bytes)}</dd>
-		</div>
-		<div>
-			<dt>Earliest renewal due</dt>
-			<dd>
-				{files.earliest_renew_by === null ? 'No files' : describeMoment(files.earliest_renew_by)}
-			</dd>
-		</div>
-		<div>
-			<dt>Files at risk</dt>
-			<dd class:at-risk={files.files_at_risk > 0}>{formatCount(files.files_at_risk)}</dd>
-		</div>
-		<div>
-			<dt>Index last changed</dt>
-			<dd>
-				{files.index_changed_at === null
-					? 'Nothing saved yet'
-					: describeMoment(files.index_changed_at)}
-			</dd>
-		</div>
-		<div>
-			<dt>Node last read it</dt>
-			<dd>{readAt === null ? 'Not yet' : describeMoment(readAt)}</dd>
-		</div>
-	</dl>
-
-	<p class="muted small">
-		A file is at risk when its renewal date is within {formatSpan(files.risk_window_seconds)} or has
-		passed. A file nobody renews is deleted by the nodes once its leases end. Dates come from the
-		clock of the device that saved or renewed the file.
-	</p>
-</section>
-
-<style>
-	.at-risk {
-		color: var(--warning);
-	}
-</style>
+		<dl class="flex flex-col divide-y divide-line-faint text-sm">
+			{#each moments as moment (moment.label)}
+				<div class="flex items-baseline justify-between gap-3 py-2.5">
+					<dt class="text-muted">{moment.label}</dt>
+					{#if moment.unixSeconds === null}
+						<dd class="text-dim">{moment.missing}</dd>
+					{:else}
+						<dd class="flex flex-col items-end">
+							<span class="text-default">{formatRelative(moment.unixSeconds, nowSeconds)}</span>
+							<span class="text-xs text-dim">{formatDateTime(moment.unixSeconds)}</span>
+						</dd>
+					{/if}
+				</div>
+			{/each}
+		</dl>
+	</div>
+</Card>

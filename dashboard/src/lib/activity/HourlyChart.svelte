@@ -1,18 +1,23 @@
 <script lang="ts">
 	/**
-	 * A bar chart of one count for each hour, drawn by hand as SVG. It has no
-	 * text inside the SVG, which is stretched to the card's width, so the axis
-	 * labels are HTML and stay sharp and readable on a phone. Layers are
-	 * stacked from the bottom, and the colours come from the page's variables,
-	 * so light and dark mode need nothing here.
+	 * A bar chart of one count for each hour, drawn by hand as SVG because the
+	 * design system has no chart. It has no text inside the SVG, which is
+	 * stretched to the card's width, so the axis labels are HTML and stay sharp
+	 * on a phone. Layers are stacked from the bottom, and the colours are the
+	 * design system's tokens, so light and dark mode need nothing here.
 	 */
+	import { Card } from '@neoworks-dev/ui';
+
 	import { formatClockTime, formatCount } from '../format.ts';
 	import { niceCeiling, stackSegments, tallestStack } from './chart.ts';
 
-	/** One part of every bar: what it counts, and whether it is a good or a bad outcome. */
+	/** The colour of one part of every bar. */
+	type Tone = 'blue' | 'green' | 'red';
+
+	/** One part of every bar: what it counts, and its colour. */
 	interface Layer {
 		label: string;
-		tone: 'good' | 'bad';
+		tone: Tone;
 		/** One value for each hour, in the order of `hourStarts`. */
 		values: number[];
 	}
@@ -26,6 +31,18 @@
 
 	/** The width left empty at each side of a bar, so bars have gaps between them. */
 	const BAR_MARGIN = 1.5;
+
+	// Written out in full so that Tailwind finds each class name.
+	const barClasses: Record<Tone, string> = {
+		blue: 'fill-blue',
+		green: 'fill-green',
+		red: 'fill-red'
+	};
+	const swatchClasses: Record<Tone, string> = {
+		blue: 'bg-blue',
+		green: 'bg-green',
+		red: 'bg-red'
+	};
 
 	let valuesByLayer = $derived(layers.map((layer) => layer.values));
 	let ceiling = $derived(niceCeiling(tallestStack(valuesByLayer)));
@@ -53,173 +70,95 @@
 	}
 </script>
 
-<figure class="card">
-	<figcaption>
-		<h3>{title}</h3>
-		{#if layers.length > 1}
-			<ul class="legend">
-				{#each layers as layer (layer.label)}
-					<li><span class="swatch {layer.tone}"></span>{layer.label}</li>
-				{/each}
-			</ul>
-		{/if}
-	</figcaption>
+<div class="min-w-0">
+	<Card surface="elevated">
+		<div class="flex flex-col gap-3">
+			<div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+				<h3 class="text-sm font-semibold text-default">{title}</h3>
+				{#if layers.length > 1}
+					<ul class="flex gap-3 text-xs text-muted">
+						{#each layers as layer (layer.label)}
+							<li class="flex items-center gap-1.5">
+								<span class="size-2 rounded-full {swatchClasses[layer.tone]}"></span>
+								{layer.label}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
 
-	<div class="plot">
-		<div class="y-axis" aria-hidden="true">
-			<span>{formatCount(ceiling)}</span>
-			<span>0</span>
-		</div>
+			<div class="flex h-28 gap-2">
+				<div
+					class="flex w-8 flex-none flex-col justify-between text-right text-2xs leading-none text-faint tabular-nums"
+					aria-hidden="true"
+				>
+					<span>{formatCount(ceiling)}</span>
+					<span>0</span>
+				</div>
 
-		<svg
-			viewBox="0 0 {WIDTH} {HEIGHT}"
-			preserveAspectRatio="none"
-			role="img"
-			aria-label={summary}
-		>
-			<line class="grid" x1="0" y1="0" x2={WIDTH} y2="0" />
-			<line class="grid" x1="0" y1={HEIGHT / 2} x2={WIDTH} y2={HEIGHT / 2} />
-			{#each hourStarts as _, hour (hour)}
-				<g>
-					<title>{describeHour(hour)}</title>
-					<!-- A faint slot behind every hour, so quiet hours show as empty, not missing. -->
-					<rect
-						class="slot"
-						x={hour * slotWidth + BAR_MARGIN}
-						y="0"
-						width={slotWidth - 2 * BAR_MARGIN}
-						height={HEIGHT}
+				<svg
+					class="block h-full min-w-0 flex-1 overflow-visible"
+					viewBox="0 0 {WIDTH} {HEIGHT}"
+					preserveAspectRatio="none"
+					role="img"
+					aria-label={summary}
+				>
+					<line
+						class="stroke-line [vector-effect:non-scaling-stroke] [stroke-dasharray:3_3]"
+						x1="0"
+						y1="0"
+						x2={WIDTH}
+						y2="0"
 					/>
-					{#each segments[hour] as segment, layerIndex (layerIndex)}
-						{#if segment.height > 0}
+					<line
+						class="stroke-line [vector-effect:non-scaling-stroke] [stroke-dasharray:3_3]"
+						x1="0"
+						y1={HEIGHT / 2}
+						x2={WIDTH}
+						y2={HEIGHT / 2}
+					/>
+					{#each hourStarts as _, hour (hour)}
+						<g>
+							<title>{describeHour(hour)}</title>
+							<!-- A faint slot behind every hour, so quiet hours show as empty, not missing. -->
 							<rect
-								class={layers[layerIndex].tone}
+								class="fill-raised"
 								x={hour * slotWidth + BAR_MARGIN}
-								y={segment.y}
+								y="0"
 								width={slotWidth - 2 * BAR_MARGIN}
-								height={segment.height}
+								height={HEIGHT}
 							/>
-						{/if}
+							{#each segments[hour] as segment, layerIndex (layerIndex)}
+								{#if segment.height > 0}
+									<rect
+										class={barClasses[layers[layerIndex].tone]}
+										x={hour * slotWidth + BAR_MARGIN}
+										y={segment.y}
+										width={slotWidth - 2 * BAR_MARGIN}
+										height={segment.height}
+									/>
+								{/if}
+							{/each}
+						</g>
 					{/each}
-				</g>
-			{/each}
-			<line class="base" x1="0" y1={HEIGHT} x2={WIDTH} y2={HEIGHT} />
-		</svg>
-	</div>
+					<line
+						class="stroke-line-strong [vector-effect:non-scaling-stroke]"
+						x1="0"
+						y1={HEIGHT}
+						x2={WIDTH}
+						y2={HEIGHT}
+					/>
+				</svg>
+			</div>
 
-	<div class="x-axis" aria-hidden="true">
-		<span>{formatClockTime(hourStarts[0])}</span>
-		<span>now</span>
-	</div>
+			<div class="flex justify-between pl-10 text-2xs text-faint" aria-hidden="true">
+				<span>{formatClockTime(hourStarts[0])}</span>
+				<span>now</span>
+			</div>
 
-	{#if total === 0}
-		<p class="muted small">Nothing in the last {hourStarts.length} hours.</p>
-	{/if}
-</figure>
-
-<style>
-	figure {
-		margin: 0;
-		min-width: 0;
-	}
-
-	figcaption {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: 0.25rem 1rem;
-	}
-
-	.legend {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.25rem 1rem;
-		margin: 0;
-		padding: 0;
-		list-style: none;
-		font-size: 0.875rem;
-		color: var(--muted);
-	}
-
-	.swatch {
-		display: inline-block;
-		width: 0.75rem;
-		height: 0.75rem;
-		border-radius: 0.2rem;
-		margin-right: 0.35rem;
-		vertical-align: -0.05rem;
-	}
-
-	.swatch.good {
-		background: var(--accent);
-	}
-
-	.swatch.bad {
-		background: var(--danger);
-	}
-
-	.plot {
-		display: flex;
-		gap: 0.5rem;
-		height: 7.5rem;
-	}
-
-	.y-axis {
-		display: flex;
-		flex-direction: column;
-		justify-content: space-between;
-		font-size: 0.75rem;
-		line-height: 1;
-		color: var(--muted);
-		font-variant-numeric: tabular-nums;
-		text-align: right;
-		flex: none;
-		width: 3rem;
-	}
-
-	svg {
-		flex: 1;
-		min-width: 0;
-		height: 100%;
-		display: block;
-		overflow: visible;
-	}
-
-	.slot {
-		fill: var(--track);
-		opacity: 0.55;
-	}
-
-	rect.good {
-		fill: var(--accent);
-	}
-
-	rect.bad {
-		fill: var(--danger);
-	}
-
-	/* The lines keep their width however far the chart is stretched. */
-	line {
-		vector-effect: non-scaling-stroke;
-		stroke-width: 1;
-	}
-
-	line.grid {
-		stroke: var(--border);
-		stroke-dasharray: 3 3;
-	}
-
-	line.base {
-		stroke: var(--muted);
-	}
-
-	.x-axis {
-		display: flex;
-		justify-content: space-between;
-		/* Lines up under the bars, past the y-axis labels. */
-		padding-left: 3.5rem;
-		font-size: 0.75rem;
-		color: var(--muted);
-	}
-</style>
+			{#if total === 0}
+				<p class="text-xs text-dim">No activity</p>
+			{/if}
+		</div>
+	</Card>
+</div>

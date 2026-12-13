@@ -4,6 +4,7 @@
 	 * would earn at its price. The two come from separate requests and show
 	 * separately, since the coordinator can fail one and not the other.
 	 */
+	import { Button, Card } from '@neoworks-dev/ui';
 	import { onMount } from 'svelte';
 
 	import {
@@ -15,6 +16,7 @@
 	import EarnedTokens from '#lib/earnings/EarnedTokens.svelte';
 	import EstimatedReturnsCard from '#lib/earnings/EstimatedReturnsCard.svelte';
 	import { settle, type Loaded } from '#lib/loaded.ts';
+	import Loading from '#lib/status/Loading.svelte';
 
 	let earnings = $state<Loaded<TokenEarnings>>({ kind: 'loading' });
 	let returns = $state<Loaded<EstimatedReturns>>({ kind: 'loading' });
@@ -41,42 +43,37 @@
 	<title>Earnings · Node dashboard</title>
 </svelte:head>
 
-<div class="page">
-	<div class="page-header">
-		<h1>Earnings</h1>
-		<p class="muted">What your node earned and what its space could earn.</p>
-	</div>
+<div class="flex flex-col gap-4">
+	<h1 class="text-xl font-semibold text-default">Earnings</h1>
 
 	{#if earnings.kind === 'loading' || returns.kind === 'loading'}
-		<p class="muted">Loading…</p>
+		<Loading />
 	{/if}
 
 	{#if earnings.kind === 'ready'}
 		<EarnedTokens earnings={earnings.value} />
 	{:else if earnings.kind === 'unavailable'}
 		<!-- The node's reason, such as having no coordinator, is a normal state. -->
-		<section class="card" aria-labelledby="earned-unavailable-heading">
-			<h2 id="earned-unavailable-heading">Earned</h2>
-			<p class="notice" role="status">{earnings.message}</p>
-		</section>
+		<Card surface="elevated">
+			<p class="text-sm text-muted" role="status">{earnings.message}</p>
+		</Card>
 	{:else if earnings.kind === 'failed'}
-		<p class="notice error" role="alert">{earnings.message}</p>
+		<p class="text-sm text-red" role="alert">{earnings.message}</p>
 	{/if}
 
 	{#if returns.kind === 'ready'}
 		<EstimatedReturnsCard returns={returns.value} />
 	{:else if returns.kind === 'unavailable'}
-		<section class="card" aria-labelledby="returns-unavailable-heading">
-			<h2 id="returns-unavailable-heading">Estimated returns</h2>
-			<p class="notice" role="status">{returns.message}</p>
-		</section>
+		<Card surface="elevated">
+			<p class="text-sm text-muted" role="status">{returns.message}</p>
+		</Card>
 	{:else if returns.kind === 'failed'}
-		<p class="notice error" role="alert">{returns.message}</p>
+		<p class="text-sm text-red" role="alert">{returns.message}</p>
 	{/if}
 
 	{#if canTryAgain}
 		<div>
-			<button type="button" class="secondary" onclick={load}>Try again</button>
+			<Button size="sm" onclick={load}>Try again</Button>
 		</div>
 	{/if}
 </div>

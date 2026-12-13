@@ -1,5 +1,7 @@
 <script lang="ts">
 	/** Overview: how much space the node offers and uses, and how to change it. */
+	import { Button, Card, IconCircle, ListRow, Select, StatusBadge } from '@neoworks-dev/ui';
+	import RocketIcon from 'phosphor-svelte/lib/RocketIcon';
 	import { onMount } from 'svelte';
 
 	import { resolve } from '$app/paths';
@@ -20,16 +22,18 @@
 		percentOf,
 		splitIntoUnit
 	} from '#lib/format.ts';
-
-	/** A bar this full or fuller is shown in the warning colour. */
-	const NEARLY_FULL_PERCENT = 90;
+	import Figure from '#lib/status/Figure.svelte';
+	import Loading from '#lib/status/Loading.svelte';
+	import UsageBar from '#lib/status/UsageBar.svelte';
+	import TextField from '#lib/TextField.svelte';
 
 	let status = $state<NodeStatus | null>(null);
 	let settings = $state<OperatorSettings | null>(null);
 	let loadError = $state<string | null>(null);
 	let setupUnfinished = $state(false);
 
-	let amount = $state<number | null>(null);
+	/** The amount as typed: a text field holds text, and the number is read on save. */
+	let amountText = $state('');
 	let unit = $state<'GB' | 'TB'>('GB');
 	let saving = $state(false);
 	let saveError = $state<string | null>(null);
@@ -58,19 +62,23 @@
 	/** Puts the space offered into the form, in the unit it reads best in. */
 	function fillForm(capacityBytes: number | null) {
 		if (capacityBytes === null) {
-			amount = null;
+			amountText = '';
 			unit = 'GB';
 			return;
 		}
-		({ amount, unit } = splitIntoUnit(capacityBytes));
+		const split = splitIntoUnit(capacityBytes);
+		amountText = String(split.amount);
+		unit = split.unit;
 	}
 
 	async function save(event: SubmitEvent) {
 		event.preventDefault();
 		saved = false;
 		saveError = null;
-		if (amount === null || !(amount > 0)) {
-			saveError = 'Enter how much space to offer, more than zero.';
+		// An empty field reads as 0, which is refused like any amount that is not above zero.
+		const amount = Number(amountText);
+		if (!(amount > 0)) {
+			saveError = 'Enter an amount above zero.';
 			return;
 		}
 
@@ -94,108 +102,96 @@
 	<title>Overview · Node dashboard</title>
 </svelte:head>
 
-<div class="page">
-	<div class="page-header">
-		<h1>Overview</h1>
-		<p class="muted">What your node stores and how long it has been up.</p>
-	</div>
+<div class="flex flex-col gap-4">
+	<h1 class="text-xl font-semibold text-default">Overview</h1>
 
 	{#if setupUnfinished}
-		<p class="notice warning" role="status">
-			This node is not fully set up yet.
-			<a href={resolve('/(app)/onboarding')}>Finish setting it up</a>.
-		</p>
+		<ListRow title="Finish setup" href={resolve('/(app)/onboarding')} chevron>
+			{#snippet leading()}
+				<IconCircle icon={RocketIcon} tone="amber" size="sm" />
+			{/snippet}
+		</ListRow>
 	{/if}
 
 	{#if loadError !== null}
-		<p class="notice error" role="alert">{loadError}</p>
+		<p class="text-sm text-red" role="alert">{loadError}</p>
 	{:else if status === null || settings === null}
-		<p class="muted">Loading…</p>
+		<Loading />
 	{:else}
-		<section class="card" aria-labelledby="storage-heading">
-			<h2 id="storage-heading">Storage</h2>
+		<Card surface="elevated" padding="lg">
+			<div class="flex flex-col gap-4">
+				<div class="flex items-end justify-between gap-3">
+					<Figure size="lg" value={formatBytes(status.used_bytes)} label="Stored" />
+					{#if status.offered_bytes === null}
+						<StatusBadge tone="amber">No space offered</StatusBadge>
+					{:else}
+						<span class="pb-5 text-sm text-muted tabular-nums">
+							of {formatBytes(status.offered_bytes)}
+						</span>
+					{/if}
+				</div>
 
-			{#if status.offered_bytes === null}
-				<div class="figure">
-					<span class="label">Used</span>
-					<span class="value">{formatBytes(status.used_bytes)}</span>
-				</div>
-				<p class="notice warning">
-					You have not chosen how much space this node offers. Set it below so the network knows
-					how much it can store here.
-				</p>
-			{:else}
-				<div class="figure">
-					<span class="label">Offered</span>
-					<span class="value">{formatBytes(status.offered_bytes)}</span>
-				</div>
-				<div
-					class="bar"
-					role="progressbar"
-					aria-label="Space used"
-					aria-valuemin="0"
-					aria-valuemax="100"
-					aria-valuenow={Math.round(usedPercent)}
-				>
-					<div
-						class="bar-fill"
-						class:nearly-full={usedPercent >= NEARLY_FULL_PERCENT}
-						style:width="{usedPercent}%"
-					></div>
-				</div>
-				<div class="bar-legend">
-					<span>Used {formatBytes(status.used_bytes)} ({Math.round(usedPercent)}%)</span>
-					<span>Free {formatBytes(status.free_bytes ?? 0)}</span>
-				</div>
-			{/if}
-		</section>
+				{#if status.offered_bytes !== null}
+					<UsageBar percent={usedPercent} />
+					<div class="flex justify-between text-xs text-muted tabular-nums">
+						<span>{Math.round(usedPercent)}% used</span>
+						<span>{formatBytes(status.free_bytes ?? 0)} free</span>
+					</div>
+				{/if}
+			</div>
+		</Card>
 
-		<div class="card-grid">
-			<div class="card figure">
-				<span class="label">Pieces held</span>
-				<span class="value">{formatCount(status.pieces_held)}</span>
-			</div>
-			<div class="card figure">
-				<span class="label">Uptime</span>
-				<span class="value">{formatUptime(status.uptime_seconds)}</span>
-			</div>
+		<div class="grid grid-cols-2 gap-4">
+			<Card surface="elevated" padding="lg">
+				<Figure value={formatCount(status.pieces_held)} label="Pieces" />
+			</Card>
+			<Card surface="elevated" padding="lg">
+				<Figure value={formatUptime(status.uptime_seconds)} label="Uptime" />
+			</Card>
 		</div>
 
-		<section class="card" aria-labelledby="space-heading">
-			<h2 id="space-heading">Space offered</h2>
-			<p class="muted small">
-				The space cannot go below the {formatBytes(settings.used_bytes)} that pieces take now; it
-				can drop further once their leases end and the node deletes them. The node tells its
-				coordinator about a change straight away.
-			</p>
+		<Card surface="elevated" padding="lg">
+			<form onsubmit={save} class="flex flex-col gap-4">
+				<h2 class="text-sm font-semibold text-default">Space offered</h2>
 
-			<form onsubmit={save}>
-				<label>
-					Space to offer
-					<span class="field-row">
-						<input
+				<div class="flex items-end gap-2">
+					<div class="min-w-0 flex-1">
+						<TextField
+							label="Amount"
+							bind:value={amountText}
 							type="number"
-							bind:value={amount}
 							min="0"
 							step="any"
 							inputmode="decimal"
+							supportingText="At least {formatBytes(settings.used_bytes)}"
 							required
 						/>
-						<select bind:value={unit} aria-label="Unit">
-							<option value="GB">GB</option>
-							<option value="TB">TB</option>
-						</select>
-					</span>
-				</label>
+					</div>
+					<div class="pb-6">
+						<Select
+							value={unit}
+							onChange={(value) => (unit = value === 'TB' ? 'TB' : 'GB')}
+							options={[
+								{ value: 'GB', label: 'GB' },
+								{ value: 'TB', label: 'TB' }
+							]}
+						/>
+					</div>
+				</div>
 
 				{#if saveError !== null}
-					<p class="notice error" role="alert">{saveError}</p>
-				{:else if saved}
-					<p class="notice success" role="status">Saved. The node offers the new space now.</p>
+					<p class="text-sm text-red" role="alert">{saveError}</p>
 				{/if}
 
-				<button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+				<div class="flex items-center gap-3">
+					<Button type="submit" variant="primary" disabled={saving}>
+						{saving ? 'Saving…' : 'Save'}
+					</Button>
+					{#if saved}
+						<StatusBadge tone="green">Saved</StatusBadge>
+					{/if}
+				</div>
 			</form>
-		</section>
+		</Card>
 	{/if}
 </div>
