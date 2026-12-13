@@ -4,10 +4,16 @@
 //! chunks it is a keeper of; the second keeper of a chunk repairing while
 //! the first is offline; and an account's index registering its files and
 //! commits and taking in where the coordinator moved them.
+//!
+//! The tests that register nodes run on several threads. On one thread the
+//! coordinators, the nodes and the test share a debug build's slow work (keys,
+//! signatures, rebuilding pieces), and a node that cannot answer the
+//! coordinator's 10-second check while it waits for its turn is refused
+//! registration.
 
 mod test_nodes;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_client::account::Account;
 use mesh_client::chunk_registration::{
@@ -47,6 +53,12 @@ fn now() -> u64 {
 /// Settings that probe, publish and look for repairs every 100 ms, wait
 /// `repair_delay` while a chunk has a spare piece, and share the chunks
 /// among `coordinators` if given.
+///
+/// Speed tests keep their default interval: repair does not use bandwidth,
+/// and each test downloads 8 MB from every node, one after another. Run
+/// every 100 ms by two coordinators, that load starves the nodes on a busy
+/// machine until one misses the coordinator's 10-second check when it
+/// registers.
 fn fast_settings(
     repair_delay: Duration,
     coordinators: Option<CoordinatorList>,
@@ -54,7 +66,6 @@ fn fast_settings(
     CoordinatorSettings {
         publish_interval: Duration::from_millis(100),
         probe_interval: Duration::from_millis(100),
-        speed_test_interval: Duration::from_millis(100),
         repair_interval: Duration::from_millis(100),
         repair_delay,
         coordinators,
@@ -198,14 +209,22 @@ fn holders<'a>(nodes: &'a [TestNode], manifest: &Manifest, count: usize) -> Vec<
         .collect()
 }
 
-/// The first node list `wanted` accepts, within ten seconds.
+/// How long the tests wait for something the coordinators do on their own: a
+/// node list that holds the registered nodes, or a repair. On an idle machine
+/// these take a second or two, but the coordinators and nodes run in debug
+/// builds, and while other builds run a repair has taken well over ten
+/// seconds, so a failure is only called after a minute.
+const COORDINATOR_WORK_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The first node list `wanted` accepts, within [`COORDINATOR_WORK_DEADLINE`].
 async fn list_where(
     coordinator: &str,
     coordinators: &CoordinatorList,
     wanted: impl Fn(&NodeList) -> bool,
 ) -> NodeList {
     let client = NodeClient::new().unwrap();
-    for _ in 0..100 {
+    let deadline = Instant::now() + COORDINATOR_WORK_DEADLINE;
+    while Instant::now() < deadline {
         if let Ok((list, _)) = NodeList::fetch(&client, coordinator, coordinators).await {
             if wanted(&list) {
                 return list;
@@ -217,7 +236,7 @@ async fn list_where(
 }
 
 /// Takes in new locations until no piece of `manifest` is on `gone`, within
-/// ten seconds, and returns how many moved.
+/// [`COORDINATOR_WORK_DEADLINE`], and returns how many moved.
 async fn wait_for_repair(
     coordinators: &CoordinatorList,
     manifest: &mut Manifest,
@@ -225,7 +244,8 @@ async fn wait_for_repair(
 ) -> usize {
     let client = NodeClient::new().unwrap();
     let mut moved = 0;
-    for _ in 0..100 {
+    let deadline = Instant::now() + COORDINATOR_WORK_DEADLINE;
+    while Instant::now() < deadline {
         moved += take_new_locations(&client, coordinators, manifest)
             .await
             .unwrap();
@@ -242,7 +262,7 @@ async fn wait_for_repair(
     panic!("the coordinator did not repair the chunks");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chunk_without_a_spare_is_repaired_at_once() {
     let hour = Duration::from_secs(60 * 60);
     let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
@@ -282,7 +302,7 @@ async fn a_chunk_without_a_spare_is_repaired_at_once() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chunk_with_a_spare_waits_for_the_delay() {
     let hour = Duration::from_secs(60 * 60);
     let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
@@ -310,7 +330,7 @@ async fn a_chunk_with_a_spare_waits_for_the_delay() {
     assert_eq!(moved, 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_that_require_tokens_are_paid_for_rebuilt_pieces() {
     let (_data, coordinator, coordinators) = start_coordinator(Duration::ZERO, &[]).await;
     let settings = NodeSettings {
@@ -384,9 +404,11 @@ async fn nodes_that_require_tokens_are_paid_for_rebuilt_pieces() {
     );
 }
 
-/// Waits up to ten seconds for the coordinator's first price table.
+/// Waits up to [`COORDINATOR_WORK_DEADLINE`] for the coordinator's first
+/// price table.
 async fn wait_for_prices(coordinator: &str) {
-    for _ in 0..100 {
+    let deadline = Instant::now() + COORDINATOR_WORK_DEADLINE;
+    while Instant::now() < deadline {
         let response = reqwest::get(format!("{coordinator}/prices")).await;
         if response.is_ok_and(|response| response.status().is_success()) {
             return;
@@ -489,7 +511,7 @@ async fn each_chunk_is_registered_with_its_two_keepers() {
     assert_eq!(moved, 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_second_keeper_repairs_while_the_first_is_offline() {
     let (_directories, both, tasks) = start_coordinators(2, Duration::ZERO).await;
     let (nodes, list) = start_nodes_at_all(&both, 8).await;
@@ -524,7 +546,7 @@ async fn the_second_keeper_repairs_while_the_first_is_offline() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_second_keeper_repairs_a_chunk_the_first_does_not_keep() {
     let hour = Duration::from_secs(60 * 60);
     let (_directories, both, _tasks) = start_coordinators(2, hour).await;
@@ -555,7 +577,7 @@ async fn the_second_keeper_repairs_a_chunk_the_first_does_not_keep() {
     assert!(wait_for_repair(&both, &mut manifest, &holders).await >= 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_second_keeper_takes_in_what_the_first_repaired() {
     let (_directories, both, _tasks) = start_coordinators(2, Duration::ZERO).await;
     let (nodes, list) = start_nodes_at_all(&both, 8).await;
@@ -576,7 +598,8 @@ async fn the_second_keeper_takes_in_what_the_first_repaired() {
     // The first repaired; the second, asking it before repairing, takes in
     // the same new location instead of rebuilding the piece elsewhere.
     let repaired = locations_at(&client, &keepers[0].url, &id).await.unwrap();
-    for _ in 0..100 {
+    let deadline = Instant::now() + COORDINATOR_WORK_DEADLINE;
+    while Instant::now() < deadline {
         let second = locations_at(&client, &keepers[1].url, &id).await.unwrap();
         if second == repaired {
             return;
@@ -646,7 +669,7 @@ async fn all_registered(coordinator: &str, manifest: &Manifest) -> bool {
     true
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_and_commits_stored_through_the_index_are_registered() {
     let hour = Duration::from_secs(60 * 60);
     let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
@@ -665,7 +688,7 @@ async fn files_and_commits_stored_through_the_index_are_registered() {
     assert!(all_registered(&coordinator, &commit).await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewing_the_index_registers_what_was_stored_without_a_coordinator() {
     let hour = Duration::from_secs(60 * 60);
     let (_data, coordinator, coordinators) = start_coordinator(hour, &[]).await;
@@ -691,7 +714,7 @@ async fn renewing_the_index_registers_what_was_stored_without_a_coordinator() {
     assert!(all_registered(&coordinator, &renewal_commit).await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reading_the_index_takes_in_pieces_the_coordinator_moved() {
     let (_data, coordinator, coordinators) = start_coordinator(Duration::ZERO, &[]).await;
     let (nodes, list) =

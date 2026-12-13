@@ -104,9 +104,12 @@ async fn a_registered_nodes_bandwidth_is_measured_and_published() {
             .any(|node| node.bandwidth_bits_per_second.is_some())
     })
     .await;
-    // Over localhost the node is far faster than any real connection.
+    // The coordinator gives a speed test a minute, and 8 MB in a minute is
+    // about 1 Mbit/s, so a test that finished is above that. How far above
+    // depends on the machine: localhost on a busy one was measured as low as
+    // 45 Mbit/s, so a higher floor would test the machine, not the coordinator.
     let bandwidth = snapshot.body.nodes[0].bandwidth_bits_per_second.unwrap();
-    assert!(bandwidth > 100_000_000, "{bandwidth} bits per second");
+    assert!(bandwidth > 1_000_000, "{bandwidth} bits per second");
     // One node watched for moments says nothing about losses yet.
     assert_eq!(snapshot.body.daily_loss_per_million, None);
 }
