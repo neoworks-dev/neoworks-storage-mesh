@@ -215,7 +215,7 @@ only your own machine or network reaches:
 
 ```sh
 target/release/mesh-node --data data/node-1 --dashboard-listen 127.0.0.1:7101 \
-  --dashboard-files dashboard
+  --dashboard-files dashboard/build
 ```
 
 On first start the node prints a one-time setup code and keeps it in
@@ -225,6 +225,28 @@ stops working. Later visits sign in with the password. The files in
 `--dashboard-files` are the dashboard's pages; until they are there, the node
 shows a placeholder.
 
+#### Building the dashboard
+
+The pages are a SvelteKit app in `dashboard/`, built to static files. With
+Node.js 22.17 or later:
+
+```sh
+cd dashboard
+npm ci
+npm run build
+```
+
+The files land in `dashboard/build`, which is what `--dashboard-files` should
+name: the flag's default, `dashboard`, is the app's source. The node serves
+`index.html` for every path that is not a file, which is how the app draws its
+own pages. A new build shows up without restarting the node.
+
+To work on the pages, start a node with `--dashboard-listen 127.0.0.1:7101`
+and run `npm run dev` in `dashboard/`, which serves the pages with live reload
+and sends the API calls to that node. `npm run check` type-checks the app and
+`npm test` tests its number formatting. Container images, which will build the
+dashboard, come with #114.
+
 The dashboard answers only to requests that name it as `localhost` or by an
 IP address, such as `http://192.168.1.20:7101`. A web page on another site
 can make your browser send requests to an address on your network under a
@@ -233,7 +255,7 @@ open the dashboard by a name on your network, allow it:
 
 ```sh
 target/release/mesh-node --data data/node-1 --dashboard-listen 0.0.0.0:7101 \
-  --dashboard-allow-host nas.local
+  --dashboard-files dashboard/build --dashboard-allow-host nas.local
 ```
 
 The dashboard shows the space the node offers and lets you change it, never

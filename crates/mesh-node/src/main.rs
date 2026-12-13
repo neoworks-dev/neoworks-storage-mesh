@@ -20,7 +20,7 @@
 //!
 //! ```sh
 //! mesh-node --data ./data/node-1 --dashboard-listen 127.0.0.1:7002 \
-//!     --dashboard-files ./dashboard --dashboard-allow-host nas.local
+//!     --dashboard-files ./dashboard/build --dashboard-allow-host nas.local
 //! ```
 //!
 //! Pieces can live in an S3-compatible bucket instead of the data directory,

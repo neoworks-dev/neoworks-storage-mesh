@@ -1,0 +1,291 @@
+/*
+ * The dashboard's look: plain CSS, no framework. Colours are variables so that
+ * light and dark only differ in the block under `prefers-color-scheme`.
+ * Components add a little CSS of their own; what several pages share (cards,
+ * forms, buttons, bars, notices) is here.
+ */
+
+:root {
+	color-scheme: light dark;
+
+	--page: #f5f6f8;
+	--card: #ffffff;
+	--border: #dde1e8;
+	--text: #1b2230;
+	--muted: #5a6577;
+	--accent: #2a5fd4;
+	--accent-text: #ffffff;
+	--accent-soft: #e6edfb;
+	--track: #e6e9ef;
+	--warning: #a35a00;
+	--warning-soft: #fdf1df;
+	--danger: #b3261e;
+	--danger-soft: #fbe9e7;
+	--success: #1d7a46;
+	--success-soft: #e4f4ea;
+
+	--radius: 0.75rem;
+	--gap: 1rem;
+	font-family:
+		system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+	font-size: 100%;
+	line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--page: #111418;
+		--card: #1a1f27;
+		--border: #2c3340;
+		--text: #e7eaf0;
+		--muted: #9ba5b5;
+		--accent: #7aa5ff;
+		--accent-text: #0e1420;
+		--accent-soft: #232e45;
+		--track: #2a313d;
+		--warning: #f0b45c;
+		--warning-soft: #33281a;
+		--danger: #ff9188;
+		--danger-soft: #3a1f1d;
+		--success: #6fd39b;
+		--success-soft: #1b3226;
+	}
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--page);
+	color: var(--text);
+}
+
+h1,
+h2,
+h3 {
+	line-height: 1.25;
+	margin: 0;
+}
+
+h1 {
+	font-size: 1.5rem;
+}
+
+h2 {
+	font-size: 1.1rem;
+}
+
+p {
+	margin: 0;
+}
+
+a {
+	color: var(--accent);
+}
+
+code {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 0.9em;
+	background: var(--track);
+	padding: 0.1em 0.35em;
+	border-radius: 0.3em;
+}
+
+:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.muted {
+	color: var(--muted);
+}
+
+.small {
+	font-size: 0.875rem;
+}
+
+/* A page: a title with a line under it, then cards. */
+.page {
+	display: flex;
+	flex-direction: column;
+	gap: var(--gap);
+}
+
+.page-header {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	margin-bottom: 0.25rem;
+}
+
+.card {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 1.25rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+}
+
+.card-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+	gap: var(--gap);
+}
+
+/* A number with its label above it. */
+.figure {
+	display: flex;
+	flex-direction: column;
+	gap: 0.1rem;
+}
+
+.figure .label {
+	color: var(--muted);
+	font-size: 0.875rem;
+}
+
+.figure .value {
+	font-size: 1.6rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	line-height: 1.2;
+}
+
+/* A bar for how full something is. */
+.bar {
+	height: 0.75rem;
+	background: var(--track);
+	border-radius: 999px;
+	overflow: hidden;
+}
+
+.bar-fill {
+	height: 100%;
+	background: var(--accent);
+	border-radius: 999px;
+	min-width: 0;
+}
+
+.bar-fill.nearly-full {
+	background: var(--warning);
+}
+
+.bar-legend {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 0.25rem 1rem;
+	font-size: 0.875rem;
+	color: var(--muted);
+}
+
+/* Forms */
+form {
+	display: flex;
+	flex-direction: column;
+	gap: 0.9rem;
+}
+
+label {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	font-weight: 500;
+}
+
+label .hint {
+	font-weight: 400;
+	font-size: 0.875rem;
+	color: var(--muted);
+}
+
+input,
+select {
+	font: inherit;
+	color: inherit;
+	background: var(--page);
+	border: 1px solid var(--border);
+	border-radius: 0.5rem;
+	padding: 0.6rem 0.75rem;
+	min-width: 0;
+	width: 100%;
+}
+
+input:focus-visible,
+select:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 0;
+	border-color: var(--accent);
+}
+
+.field-row {
+	display: flex;
+	gap: 0.5rem;
+}
+
+.field-row select {
+	width: auto;
+	flex: none;
+	min-width: 5rem;
+}
+
+button,
+.button {
+	font: inherit;
+	font-weight: 600;
+	cursor: pointer;
+	border: 1px solid transparent;
+	border-radius: 0.5rem;
+	padding: 0.6rem 1rem;
+	background: var(--accent);
+	color: var(--accent-text);
+	text-decoration: none;
+	text-align: center;
+}
+
+button:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+}
+
+button.secondary {
+	background: transparent;
+	color: var(--text);
+	border-color: var(--border);
+}
+
+/* Notices say what happened, with the colour of how much it matters. */
+.notice {
+	padding: 0.7rem 0.9rem;
+	border-radius: 0.5rem;
+	font-size: 0.95rem;
+	background: var(--accent-soft);
+}
+
+.notice.error {
+	background: var(--danger-soft);
+	color: var(--danger);
+}
+
+.notice.warning {
+	background: var(--warning-soft);
+	color: var(--warning);
+}
+
+.notice.success {
+	background: var(--success-soft);
+	color: var(--success);
+}
+
+/* Small screens: tighter cards. */
+@media (max-width: 30rem) {
+	.card {
+		padding: 1rem;
+	}
+}

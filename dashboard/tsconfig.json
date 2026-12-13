@@ -1,0 +1,7 @@
+{
+	"extends": "$app/tsconfig",
+	"include": ["src", "*.ts"],
+	"compilerOptions": {
+		"allowImportingTsExtensions": true
+	}
+}
