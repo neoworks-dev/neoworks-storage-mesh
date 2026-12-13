@@ -89,7 +89,7 @@ async fn another_device_finds_the_collection_through_the_index() {
     let keys = phone_index.collection_keys("calendar").unwrap().unwrap();
     let mut calendar = Collection::default();
     calendar
-        .follow(&client, &list, &keys.access())
+        .follow(&client, &list, None, &keys.access())
         .await
         .unwrap();
 
@@ -109,7 +109,10 @@ async fn renewing_the_index_renews_the_collections_handed_in() {
     let mut index = Index::default();
     let alone = index.renew(&session).await.unwrap();
     let mut calendar = Collection::default();
-    calendar.follow(&client, &list, &access).await.unwrap();
+    calendar
+        .follow(&client, &list, None, &access)
+        .await
+        .unwrap();
     let mut collections = BTreeMap::from([
         ("calendar".to_string(), calendar),
         ("photos".to_string(), Collection::default()),
@@ -152,7 +155,7 @@ async fn sharing_a_collection_opens_that_collection_and_nothing_else() {
 
     // Someone else, holding only the calendar's access.
     let mut shared = Collection::default();
-    shared.follow(&client, &list, &access).await.unwrap();
+    shared.follow(&client, &list, None, &access).await.unwrap();
     assert_eq!(shared.entries().unwrap()["event-1"][&1], json!("dentist"));
 
     // The calendar's read key does not open the owner's index.
@@ -161,7 +164,7 @@ async fn sharing_a_collection_opens_that_collection_and_nothing_else() {
         read_key: access.read_key,
     };
     let result = Collection::default()
-        .follow(&client, &list, &index_with_calendar_key)
+        .follow(&client, &list, None, &index_with_calendar_key)
         .await;
     assert!(matches!(
         result,

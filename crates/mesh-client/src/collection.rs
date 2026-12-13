@@ -26,7 +26,7 @@ use mesh_core::node_list::CoordinatorList;
 use mesh_core::pointer::SigningKey;
 use serde::{Deserialize, Serialize};
 
-use crate::chunk_registration::{RegisterError, register};
+use crate::chunk_registration::{RegisterError, register, take_new_locations};
 use crate::commits::{
     FetchCommitError, PublishHeadError, ReadHeadError, fetch_new, publish_head, read_head,
     store_commit,
@@ -161,17 +161,58 @@ impl Collection {
     }
 
     /// The manifests of every commit in the collection's history, which
-    /// renewing has to keep alive with the data.
+    /// renewing has to keep alive with the data, with the pieces repair moved
+    /// as far as this device knows ([`Collection::take_moved_locations`]).
     pub fn commit_manifests(&self) -> Result<Vec<Manifest>, CollectionError> {
+        let references = self.commit_references()?;
+        Ok(references
+            .iter()
+            .map(|reference| self.graph.manifest_of(reference).clone())
+            .collect())
+    }
+
+    /// A reference to every commit in the history, the head first, as the
+    /// head and the commits that follow others name them.
+    fn commit_references(&self) -> Result<Vec<CommitRef>, CollectionError> {
         let Some(head) = &self.head else {
             return Ok(Vec::new());
         };
-        let mut manifests = vec![head.manifest.clone()];
+        let mut references = vec![head.clone()];
         for id in self.graph.history(&head.id)? {
             let commit = self.graph.get(&id).ok_or(MissingCommit(id))?;
-            manifests.extend(commit.parents.iter().map(|parent| parent.manifest.clone()));
+            references.extend(commit.parents.iter().cloned());
         }
-        Ok(manifests)
+        Ok(references)
+    }
+
+    /// Asks `coordinators` again where the pieces are of the commits that
+    /// have one on a node `list` does not have, which is down or gone and so
+    /// may have had its pieces rebuilt elsewhere. Keeps what they say, and
+    /// returns how many pieces moved.
+    ///
+    /// Asking about every commit at every renewal would be a request per
+    /// chunk of the whole history. The pieces of a commit whose nodes are all
+    /// listed are renewed where they are kept, and renewing them is how a
+    /// node that no longer has one shows up.
+    pub async fn take_moved_locations(
+        &mut self,
+        client: &NodeClient,
+        list: &NodeList,
+        coordinators: &CoordinatorList,
+    ) -> Result<usize, CollectionError> {
+        let mut moved = 0;
+        for reference in self.commit_references()? {
+            let mut manifest = self.graph.manifest_of(&reference).clone();
+            if !has_unlisted_piece(&manifest, list) {
+                continue;
+            }
+            let count = take_new_locations(client, coordinators, &mut manifest).await?;
+            if count > 0 {
+                self.graph.keep_moved(reference.id, manifest);
+                moved += count;
+            }
+        }
+        Ok(moved)
     }
 
     /// Brings this device's copy up to date with the pointer, merging when
@@ -197,12 +238,13 @@ impl Collection {
         &mut self,
         client: &NodeClient,
         list: &NodeList,
+        coordinators: Option<&CoordinatorList>,
         access: &CollectionAccess,
     ) -> Result<(), CollectionError> {
         let Some((remote, version)) = self.read_remote(client, list, access).await? else {
             return Ok(());
         };
-        fetch_new(client, list, &mut self.graph, &remote).await?;
+        fetch_new(client, list, coordinators, &mut self.graph, &remote).await?;
         self.head = Some(remote);
         self.version = self.version.max(version);
         Ok(())
@@ -295,7 +337,14 @@ impl Collection {
         remote: CommitRef,
         version: u64,
     ) -> Result<bool, CollectionError> {
-        fetch_new(writer.client, writer.list, &mut self.graph, &remote).await?;
+        fetch_new(
+            writer.client,
+            writer.list,
+            writer.coordinators,
+            &mut self.graph,
+            &remote,
+        )
+        .await?;
         self.version = self.version.max(version);
         let Some(local) = &self.head else {
             self.head = Some(remote);
@@ -340,6 +389,15 @@ impl Collection {
         self.graph.insert(reference.id, commit);
         Ok(reference)
     }
+}
+
+/// Whether any piece of `manifest` is on a node `list` does not have.
+fn has_unlisted_piece(manifest: &Manifest, list: &NodeList) -> bool {
+    manifest
+        .chunks
+        .iter()
+        .flat_map(|chunk| &chunk.pieces)
+        .any(|piece| list.url_of(&piece.node).is_none())
 }
 
 /// The current Unix time in seconds.

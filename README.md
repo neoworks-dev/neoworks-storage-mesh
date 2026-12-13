@@ -168,7 +168,10 @@ target/release/mesh fetch photo.jpg photo-again.jpg $N --index other-device.json
 
 To keep everything stored, run `mesh renew-all $N` from a timer, for
 example weekly. It renews every file, the index and its pointer with one
-request per node, and warns about files that lost too many pieces.
+request per node, and warns about files that lost too many pieces. With a
+coordinator, every device that reads the index asks where repair moved the
+pieces of its old commits before fetching them, so a new device can read the
+whole history even after the nodes that first held it are gone.
 
 Nodes that require tokens are renewed by moving their pieces into a new tab
 each month, paid from the account's wallet, which the index keeps so every

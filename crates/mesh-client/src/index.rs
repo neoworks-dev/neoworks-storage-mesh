@@ -23,7 +23,9 @@
 //! is registered for repair with the coordinators responsible for its
 //! chunks, and renewing registers them again until the new date. Reading the
 //! index takes in where the coordinators moved pieces and saves the files'
-//! manifests with them, so every device sees the moves.
+//! manifests with them, so every device sees the moves. The commits' own
+//! pieces can't be saved that way, so each device asks where they are before
+//! fetching a commit and keeps what it learned with its copy of the history.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -372,6 +374,12 @@ impl Index {
     ) -> Result<IndexRenewal, IndexError> {
         self.pull(session).await?;
         let files = self.files()?;
+        // Commits can't be changed to name new nodes, since their ids are
+        // their hashes, so where repair moved their pieces is asked here and
+        // kept with the collection. Without this, renewing would miss those
+        // pieces, and registering the old nodes would undo the coordinator's
+        // repair.
+        take_moved_locations(session, &mut self.collection).await?;
         let mut commit_manifests = self.collection.commit_manifests()?;
         let mut kept = Vec::new();
         let mut unknown_collections = Vec::new();
@@ -380,15 +388,9 @@ impl Index {
                 unknown_collections.push(name.clone());
                 continue;
             };
+            take_moved_locations(session, collection).await?;
             commit_manifests.extend(collection.commit_manifests()?);
             kept.push((keys, collection));
-        }
-        // Commits can't be changed to name new nodes, since their ids are
-        // their hashes, so their moved pieces are only taken in here. Without
-        // this, renewing would miss those pieces, and registering the old
-        // nodes would undo the coordinator's repair.
-        for manifest in &mut commit_manifests {
-            take_moved_pieces(session, manifest).await?;
         }
         let manifests: Vec<&Manifest> = files
             .iter()
@@ -595,6 +597,21 @@ async fn take_moved_pieces(
         return Ok(0);
     };
     take_new_locations(session.client, coordinators, manifest).await
+}
+
+/// Asks the session's coordinators, if it has any, where repair moved the
+/// pieces of `collection`'s commits, and keeps it in the collection.
+async fn take_moved_locations(
+    session: &Session<'_>,
+    collection: &mut Collection,
+) -> Result<(), CollectionError> {
+    let Some(coordinators) = session.coordinators else {
+        return Ok(());
+    };
+    collection
+        .take_moved_locations(session.client, session.list, coordinators)
+        .await?;
+    Ok(())
 }
 
 /// A manifest as an entry's field.

@@ -86,9 +86,27 @@ pub struct MissingCommit(pub CommitId);
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Graph {
     commits: HashMap<CommitId, Commit>,
+    /// Where repair moved the pieces of some commits, as the commit's
+    /// manifest with the new nodes. A commit names its parents by manifest and
+    /// its id is the hash of its bytes, so it can't be changed to name the
+    /// new nodes; this is where a device keeps what it learned instead.
+    #[serde(default)]
+    moved: HashMap<CommitId, Manifest>,
 }
 
 impl Graph {
+    /// The manifest to fetch or renew the commit `reference` names from: the
+    /// one kept after repair moved its pieces, if this device learned of
+    /// that, and otherwise the one the reference holds.
+    pub fn manifest_of<'a>(&'a self, reference: &'a CommitRef) -> &'a Manifest {
+        self.moved.get(&reference.id).unwrap_or(&reference.manifest)
+    }
+
+    /// Keeps `manifest` as where the commit `id` is now.
+    pub fn keep_moved(&mut self, id: CommitId, manifest: Manifest) {
+        self.moved.insert(id, manifest);
+    }
+
     /// Adds `commit` under `id`. The caller has checked that `id` is the hash
     /// of the bytes the commit was stored as.
     pub fn insert(&mut self, id: CommitId, commit: Commit) {
@@ -266,6 +284,41 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries["dentist"][&1], json!("Friday"));
         assert_eq!(entries["dentist"][&2], json!("bring card"));
+    }
+
+    #[test]
+    fn a_kept_location_replaces_the_one_a_reference_names() {
+        let mut graph = Graph::default();
+        let named = reference(1);
+        let moved = Manifest {
+            size: 7,
+            chunks: Vec::new(),
+        };
+
+        assert_eq!(graph.manifest_of(&named).size, 0);
+
+        graph.keep_moved(named.id, moved);
+
+        assert_eq!(graph.manifest_of(&named).size, 7);
+        assert_eq!(graph.manifest_of(&reference(2)).size, 0);
+    }
+
+    #[test]
+    fn kept_locations_survive_being_saved_with_the_graph() {
+        let mut graph = Graph::default();
+        let named = reference(1);
+        graph.keep_moved(
+            named.id,
+            Manifest {
+                size: 7,
+                chunks: Vec::new(),
+            },
+        );
+
+        let json = serde_json::to_string(&graph).unwrap();
+        let again: Graph = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(again.manifest_of(&named).size, 7);
     }
 
     #[test]

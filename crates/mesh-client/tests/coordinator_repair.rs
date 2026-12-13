@@ -13,6 +13,7 @@ use mesh_client::account::Account;
 use mesh_client::chunk_registration::{
     locations_at, register, registration_of, take_new_locations,
 };
+use mesh_client::collection::{Collection, CollectionAccess};
 use mesh_client::commits::read_head;
 use mesh_client::index::{Index, Session};
 use mesh_client::sign_in::{auth_key, sign_up};
@@ -742,4 +743,113 @@ fn nodes_of(manifest: &Manifest) -> Vec<NodeId> {
         .flat_map(|chunk| &chunk.pieces)
         .map(|piece| piece.node)
         .collect()
+}
+
+/// An account whose index has two commits, whose first lost three of its six
+/// pieces one node at a time, each repaired by the coordinator before the
+/// next node went. Three is more than the two the 4 + 2 layout can lose, so
+/// the first commit can only be read from where repair put its pieces.
+struct LostOldCommit {
+    _coordinator_data: TempDir,
+    /// Dropping a node deletes its pieces, so the test keeps them.
+    _nodes: Vec<TestNode>,
+    coordinators: CoordinatorList,
+    client: NodeClient,
+    account: Account,
+    /// The node list once the stopped nodes are out of it.
+    list: NodeList,
+}
+
+async fn an_index_whose_old_commit_lost_three_pieces() -> LostOldCommit {
+    let (data, coordinator, coordinators) = start_coordinator(Duration::ZERO, &[]).await;
+    let (nodes, list) =
+        start_registered_nodes(&coordinator, &coordinators, 10, NodeSettings::default()).await;
+    let client = NodeClient::new().unwrap();
+    let account = Account::generate();
+    let laptop = session(&client, &list, &account, Some(&coordinators));
+    let mut index = Index::default();
+    store_in_index(&mut index, &laptop, "first.txt", &random_file(10_000, 31)).await;
+    let mut first_commit = head_commit(&client, &list, &account).await;
+    store_in_index(&mut index, &laptop, "second.txt", &random_file(10_000, 32)).await;
+    let mut second_commit = head_commit(&client, &list, &account).await;
+    // The holders are picked before any node stops, so that three of the
+    // first commit's original pieces are lost, not one piece three times.
+    let holders = holders(&nodes, &first_commit, 3);
+    assert_eq!(holders.len(), 3);
+    for holder in &holders {
+        holder.stop();
+        wait_for_repair(&coordinators, &mut first_commit, &[holder]).await;
+    }
+    wait_for_repair(&coordinators, &mut second_commit, &holders).await;
+    let list = list_where(&coordinator, &coordinators, |list| list.nodes.len() == 7).await;
+    LostOldCommit {
+        _coordinator_data: data,
+        _nodes: nodes,
+        coordinators,
+        client,
+        account,
+        list,
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_reads_old_commits_from_where_repair_moved_them() {
+    let lost = an_index_whose_old_commit_lost_three_pieces().await;
+
+    let mut without_coordinators = Index::default();
+    let result = without_coordinators
+        .pull(&session(&lost.client, &lost.list, &lost.account, None))
+        .await;
+    assert!(result.is_err());
+
+    let mut with_coordinators = Index::default();
+    with_coordinators
+        .pull(&session(
+            &lost.client,
+            &lost.list,
+            &lost.account,
+            Some(&lost.coordinators),
+        ))
+        .await
+        .unwrap();
+    assert!(with_coordinators.file("first.txt").unwrap().is_some());
+    assert!(with_coordinators.file("second.txt").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn moved_locations_are_kept_so_renewal_need_not_ask_again() {
+    let lost = an_index_whose_old_commit_lost_three_pieces().await;
+    let access = CollectionAccess {
+        head_owner: lost.account.pointer_owner(),
+        read_key: lost.account.message_key().to_bytes(),
+    };
+    let mut history = Collection::default();
+    history
+        .follow(&lost.client, &lost.list, Some(&lost.coordinators), &access)
+        .await
+        .unwrap();
+    // A coordinator that nothing listens at: asking it would fail.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = CoordinatorList {
+        version: 1,
+        coordinators: vec![ListedCoordinator {
+            key: CoordinatorKey([5; 32]),
+            url: format!("http://{}", nobody.local_addr().unwrap()),
+        }],
+    };
+    drop(nobody);
+
+    let moved = history
+        .take_moved_locations(&lost.client, &lost.list, &silent)
+        .await
+        .unwrap();
+
+    assert_eq!(moved, 0);
+    // Every commit's pieces are on listed nodes, the ones repair moved them to.
+    let manifests = history.commit_manifests().unwrap();
+    let on_unlisted = manifests
+        .iter()
+        .flat_map(nodes_of)
+        .any(|node| lost.list.url_of(&node).is_none());
+    assert!(!on_unlisted);
 }
