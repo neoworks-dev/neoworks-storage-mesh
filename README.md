@@ -173,7 +173,9 @@ request per node, and warns about files that lost too many pieces.
 Nodes that require tokens take pieces only against a tab. `store` opens one
 on each such node it picks, sized to the pieces it puts there, so nothing has
 to be opened beforehand; a file stored this way is due for renewal within a
-month. Renewing moves the pieces into a new tab each month. Both are paid from
+month. Renewing moves the pieces into a new tab each month, and so does
+storing a file again: a chunk that was stored before is moved into the tab
+instead of uploaded once more. Both are paid from
 the account's wallet, which the index keeps so every device shares it. Fill it
 with tokens from your balance, or with `--allowance` from the free allowance;
 the password is read from standard input:

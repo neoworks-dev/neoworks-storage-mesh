@@ -1,12 +1,13 @@
 //! Storing a file: cut it into chunks, seal them, cut each into pieces and put
 //! each piece on a node.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join_all;
+use mesh_core::PieceId;
 use mesh_core::layout::{MAX_PIECES, MIN_DATA_PIECES};
 use mesh_core::protocol::MAX_PIECE_BYTES;
 use tokio::io::AsyncRead;
@@ -44,9 +45,12 @@ pub enum UploadError {
 ///
 /// The file is read one chunk at a time, so it never has to fit in memory.
 /// Chunk keys come from `dedup_key`, so a chunk that is already in one of the
-/// `earlier` manifests, or earlier in this file, is not stored again: its
-/// pieces are renewed and the new manifest names them too. Every other chunk's
-/// six pieces go to six nodes the placement rules allow.
+/// `earlier` manifests, or earlier in this file, is not stored again: the
+/// new manifest names its pieces too. Nodes that grant leases renew them; on
+/// nodes that require tokens they are moved into the client's tab there,
+/// which a client with a [`TabPayer`](crate::tab_payer::TabPayer) opens when
+/// it has none. Every other chunk's six pieces go to six nodes the placement
+/// rules allow.
 pub async fn upload(
     client: &NodeClient,
     list: &NodeList,
@@ -88,11 +92,12 @@ pub async fn upload_spread(
     let mut file = FileInProgress {
         stored,
         dedup_key,
-        known: earlier
+        earlier: earlier
             .iter()
             .flat_map(|manifest| &manifest.chunks)
             .map(|chunk| (chunk.key.clone(), chunk.clone()))
             .collect(),
+        in_this_file: HashMap::new(),
         manifest: Manifest {
             size: 0,
             chunks: Vec::new(),
@@ -120,7 +125,10 @@ pub async fn upload_spread(
 struct FileInProgress<'a, 'b> {
     stored: &'a Stored<'b>,
     dedup_key: &'a DedupKey,
-    known: HashMap<ChunkKey, ChunkRecord>,
+    /// The chunks of the earlier manifests.
+    earlier: HashMap<ChunkKey, ChunkRecord>,
+    /// The chunks the manifest holds so far.
+    in_this_file: HashMap<ChunkKey, ChunkRecord>,
     manifest: Manifest,
 }
 
@@ -138,11 +146,19 @@ impl FileInProgress<'_, '_> {
         let index =
             u32::try_from(self.manifest.chunks.len()).expect("files stay below four petabytes");
         let key = self.dedup_key.chunk_key(&plaintext);
-        let record = match self.known.get(&key) {
-            Some(record) if renew_all(client, list, record, lease).await => record.clone(),
-            _ => store_chunk(self.stored, key, index, &plaintext).await?,
+        // A chunk that came earlier in this file was stored or kept a moment
+        // ago, with the full lease. Keeping it again would be free on a node
+        // that grants leases, but on one that requires tokens it moves the
+        // piece into the tab, and so pays for it a second time.
+        let record = if let Some(record) = self.in_this_file.get(&key) {
+            record.clone()
+        } else {
+            match self.earlier.get(&key) {
+                Some(record) if renew_all(client, list, record, lease).await => record.clone(),
+                _ => store_chunk(self.stored, key, index, &plaintext).await?,
+            }
         };
-        self.known.insert(record.key.clone(), record.clone());
+        self.in_this_file.insert(record.key.clone(), record.clone());
         self.manifest.chunks.push(record);
         self.manifest.size += plaintext.len() as u64;
         Ok(())
@@ -193,31 +209,40 @@ async fn store_chunk(
     })
 }
 
-/// Renews every piece of an already stored chunk for `lease`, and whether
-/// all of them still were there to renew. A chunk missing a piece, or with a
-/// piece on a node `list` no longer has, is stored again instead, rather than
+/// Keeps every piece of an already stored chunk for `lease`, and whether all
+/// of them still were there to keep. A chunk missing a piece, or with a piece
+/// on a node `list` no longer has, is stored again instead, rather than
 /// starting the new file with a loss.
+///
+/// Each node gets its pieces of the chunk in one go: it renews their leases,
+/// or, when it requires tokens, moves them into the client's tab there. See
+/// [`NodeClient::keep_pieces`].
 async fn renew_all(
     client: &NodeClient,
     list: &NodeList,
     record: &ChunkRecord,
     lease: Duration,
 ) -> bool {
-    let Some(urls) = record
-        .pieces
+    let piece_len = record.layout.piece_len(record.sealed_len as usize) as u64;
+    let mut pieces_by_url: BTreeMap<&str, Vec<(PieceId, u64)>> = BTreeMap::new();
+    for piece in &record.pieces {
+        let Some(url) = list.url_of(&piece.node) else {
+            return false;
+        };
+        pieces_by_url
+            .entry(url)
+            .or_default()
+            .push((piece.id, piece_len));
+    }
+    let keeps = pieces_by_url
         .iter()
-        .map(|piece| list.url_of(&piece.node))
-        .collect::<Option<Vec<&str>>>()
-    else {
-        return false;
-    };
-    let renewals = record
-        .pieces
+        .map(|(url, pieces)| client.keep_pieces(url, pieces, lease));
+    let answers = join_all(keeps).await;
+    answers
         .iter()
-        .zip(urls)
-        .map(|(piece, url)| client.renew(url, &piece.id, lease));
-    join_all(renewals)
-        .await
-        .into_iter()
-        .all(|result| matches!(result, Ok(Some(_))))
+        .zip(pieces_by_url.values())
+        .all(|(answer, pieces)| {
+            matches!(answer, Ok(lease_ends)
+                if lease_ends.len() == pieces.len() && lease_ends.iter().all(Option::is_some))
+        })
 }

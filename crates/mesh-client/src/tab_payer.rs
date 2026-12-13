@@ -86,17 +86,18 @@ impl TabPayer {
         }
     }
 
-    /// Pays so that the node at `node` can store a piece of `piece_len`
-    /// bytes, after it refused the piece for `shortage`.
+    /// Pays so that the node at `node` can keep `bytes` of pieces, whether
+    /// stored there or moved into the tab, after it refused them for
+    /// `shortage`.
     ///
-    /// Returns whether the piece is worth trying again. Not when the node
+    /// Returns whether the pieces are worth trying again. Not when the node
     /// has no price, the wallet holds no tokens the node takes, or the node
     /// did not take them.
     pub(crate) async fn pay_for_piece(
         &self,
         client: &NodeClient,
         node: &str,
-        piece_len: u64,
+        bytes: u64,
         shortage: Shortage<'_>,
     ) -> bool {
         let Some(price) = self.prices.get(node).copied() else {
@@ -110,7 +111,7 @@ impl TabPayer {
         if client.tab_of(node).as_deref() != shortage.refused_tab() {
             return true;
         }
-        let needed = month_cost(once(piece_len), price.tokens_per_tb_month);
+        let needed = month_cost(once(bytes), price.tokens_per_tb_month);
         let name = match shortage {
             Shortage::EmptyTab(tab) => tab.to_string(),
             Shortage::NoTab(_) => new_tab_name(),

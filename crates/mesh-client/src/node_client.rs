@@ -5,9 +5,11 @@
 //! its owner's signature.
 
 use std::collections::HashMap;
+use std::iter::once;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures::future::try_join_all;
 use mesh_core::PieceId;
 use mesh_core::merkle::SegmentProof;
 use mesh_core::pointer::Pointer;
@@ -393,6 +395,68 @@ impl NodeClient {
         Ok(Some(read_lease_end(node, response).await?))
     }
 
+    /// Keeps the pieces `pieces`, each with its length in bytes, on `node`
+    /// for `lease`, or until the node's tab ends. Returns, in order, when each
+    /// ends, or `None` for a piece the node does not hold.
+    ///
+    /// A node that grants leases renews them. A node that requires tokens
+    /// refuses that with `402`, since there keeping a piece means moving it
+    /// into a tab: the node's tab when the client has one, else one a
+    /// [`TabPayer`] opens, and a tab that has run dry is topped up the same
+    /// way. A client without a payer leaves such a node's refusal as the
+    /// error.
+    pub async fn keep_pieces(
+        &self,
+        node: &str,
+        pieces: &[(PieceId, u64)],
+        lease: Duration,
+    ) -> Result<Vec<Option<u64>>, NodeRequestError> {
+        let ids: Vec<PieceId> = pieces.iter().map(|(id, _)| *id).collect();
+        let tab = self.tab_of(node);
+        let refusal = match tab.as_deref() {
+            // Without a tab the node is first asked for a lease, which only a
+            // node that grants leases answers.
+            None => match self.renew_each(node, &ids, lease).await {
+                Err(error) if is_payment_required(&error) => error,
+                answer => return answer,
+            },
+            Some(tab) => match self.move_to_tab(node, tab, &ids).await {
+                Err(error) => error,
+                answer => return answer,
+            },
+        };
+        let Some(payer) = &self.payer else {
+            return Err(refusal);
+        };
+        let Some(shortage) = shortage_of(&refusal, tab.as_deref()) else {
+            return Err(refusal);
+        };
+        let bytes = pieces.iter().map(|(_, len)| len).sum();
+        if !payer.pay_for_piece(self, node, bytes, shortage).await {
+            return Err(refusal);
+        }
+        let Some(tab) = self.tab_of(node) else {
+            return Err(refusal);
+        };
+        self.move_to_tab(node, &tab, &ids).await
+    }
+
+    /// Renews each of `ids` on `node` for `lease`, the first one before the
+    /// others, so that a node that refuses leases is asked once.
+    async fn renew_each(
+        &self,
+        node: &str,
+        ids: &[PieceId],
+        lease: Duration,
+    ) -> Result<Vec<Option<u64>>, NodeRequestError> {
+        let Some((first, rest)) = ids.split_first() else {
+            return Ok(Vec::new());
+        };
+        let first_end = self.renew(node, first, lease).await?;
+        let rest_ends = try_join_all(rest.iter().map(|id| self.renew(node, id, lease))).await?;
+        Ok(once(first_end).chain(rest_ends).collect())
+    }
+
     /// Asks `node` for `segments` of the piece `id` with their Merkle proofs.
     /// `None` when the node does not hold the piece.
     ///
@@ -475,6 +539,17 @@ fn shortage_of<'a>(error: &NodeRequestError, tab: Option<&'a str>) -> Option<Sho
         (StatusCode::INSUFFICIENT_STORAGE, Some(tab)) => Some(Shortage::EmptyTab(tab)),
         _ => None,
     }
+}
+
+/// Whether a node refused with `402 Payment Required`.
+fn is_payment_required(error: &NodeRequestError) -> bool {
+    matches!(
+        error,
+        NodeRequestError::Refused {
+            status: StatusCode::PAYMENT_REQUIRED,
+            ..
+        }
+    )
 }
 
 /// `path` on `node`, whose base URL may end in a slash or not.
