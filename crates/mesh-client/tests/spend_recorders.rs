@@ -1,11 +1,13 @@
 //! A token's spend recorded at three coordinators: a node takes a token
 //! while its issuer is offline, a token pays only one node, a node whose first
 //! try failed can try again, and allowance tokens still need their issuer.
+//! An issuer that comes back takes in the spends recorded meanwhile, checks
+//! them itself, and does not answer new spends before.
 
 mod test_nodes;
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mesh_client::account::Account;
 use mesh_client::sign_in::{auth_key, sign_up};
@@ -19,8 +21,9 @@ use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
 use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::{Signed, SigningKey};
 use mesh_core::tokens::{
-    MICROTOKENS_PER_TOKEN, RECORD_ROUTE, SPEND_ROUTE, SpendRequest, SpendResponse, Token,
-    TokenKind, spend_recorders,
+    MICROTOKENS_PER_TOKEN, RECORD_ROUTE, RECORDED_SPENDS_ROUTE, RecordedSpends,
+    RecordedSpendsQuery, SPEND_ROUTE, SpendRequest, SpendResponse, Token, TokenKind,
+    spend_recorders,
 };
 use mesh_node::{NodeSettings, Registration, TokenSettings, register};
 use reqwest::StatusCode;
@@ -88,6 +91,9 @@ async fn start_mesh(count: usize) -> Mesh {
             // issuers have filed their keys; the tests should not wait for
             // that miss to be forgotten.
             issuer_key_retry: Duration::from_millis(200),
+            // A coordinator that restarts while the others are down asks
+            // them again quickly once they are back.
+            catch_up_retry: Duration::from_millis(200),
             coordinators: Some(list.clone()),
             own_nodes: if index == 0 {
                 vec![nodes[0].id]
@@ -238,6 +244,23 @@ impl Mesh {
         let task = spawn_coordinator(listener, data, coordinator.settings.clone());
         coordinator.task = Some(task);
         self.wait_until_listing_all_nodes(index).await;
+    }
+
+    /// Waits until the coordinator `index` answers spends of paid tokens
+    /// again after a restart, within ten seconds, by spending `probe` there
+    /// for the last node. The probe is spent by it from then on.
+    async fn wait_until_taking_paid_spends(&self, index: usize, probe: &Token) {
+        let request = signed_spend(&self.nodes[5].key, probe);
+        let http = reqwest::Client::new();
+        for _ in 0..100 {
+            let (status, _) = post_spend(&http, self.url(index), SPEND_ROUTE, &request).await;
+            if status == StatusCode::OK {
+                return;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("coordinator {index} never took paid spends again");
     }
 
     /// Pays a new tab on the node `node` with `tokens`.
@@ -460,4 +483,172 @@ async fn a_coordinator_records_only_tokens_it_is_a_recorder_of() {
     let at_issuer_other = post_spend(&http, &recorders[0].url, SPEND_ROUTE, &other).await;
     assert_eq!(at_issuer_first, (StatusCode::OK, Some(true)));
     assert_eq!(at_issuer_other, (StatusCode::OK, Some(false)));
+}
+
+/// Posts a query for recorded spends, signed with `key`, to the coordinator at
+/// `url` and returns the status and the spends it answered with.
+async fn ask_for_recorded_spends(
+    url: &str,
+    key: &SigningKey,
+    recorder: CoordinatorKey,
+) -> (StatusCode, Option<RecordedSpends>) {
+    let query = RecordedSpendsQuery {
+        recorder,
+        since: 0,
+        after: 0,
+        signed_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    };
+    let response = reqwest::Client::new()
+        .post(format!("{url}{RECORDED_SPENDS_ROUTE}"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&Signed::sign(key, query)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let answer = response.bytes().await.unwrap();
+    (status, serde_json::from_slice(&answer).ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_spends_are_only_handed_to_the_coordinators_they_are_recorded_for() {
+    let mesh = start_mesh(3).await;
+    let tokens = mesh.tokens(TokenKind::Paid, 1).await;
+    mesh.wait_for_token_keys().await;
+    mesh.pay(1, &tokens).await.unwrap();
+    let recorder = &mesh.list.coordinators[1];
+
+    // A node, which is not a coordinator, cannot read who was paid.
+    let by_a_node = ask_for_recorded_spends(&recorder.url, &mesh.nodes[1].key, recorder.key).await;
+    assert_eq!(by_a_node.0, StatusCode::FORBIDDEN);
+    assert!(by_a_node.1.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuer_that_was_stopped_takes_in_the_spends_nodes_made_while_it_was_away() {
+    let mut mesh = start_mesh(3).await;
+    let tokens = mesh.tokens(TokenKind::Paid, 3).await;
+    mesh.wait_for_token_keys().await;
+    mesh.stop(0).await;
+    // Two of three recorders say it was spent, without the issuer.
+    mesh.pay(1, &tokens[..1]).await.unwrap();
+
+    mesh.restart(0).await;
+    mesh.wait_until_taking_paid_spends(0, &tokens[2]).await;
+
+    // Asked directly, the issuer now knows which node has the token, as it
+    // would have had it been up.
+    let http = reqwest::Client::new();
+    let from_another_node = signed_spend(&mesh.nodes[2].key, &tokens[0]);
+    let from_the_same_node = signed_spend(&mesh.nodes[1].key, &tokens[0]);
+    let another_node = post_spend(&http, mesh.url(0), SPEND_ROUTE, &from_another_node).await;
+    let same_node = post_spend(&http, mesh.url(0), SPEND_ROUTE, &from_the_same_node).await;
+    assert_eq!(another_node, (StatusCode::OK, Some(false)));
+    assert_eq!(same_node, (StatusCode::OK, Some(true)));
+    // A token nobody spent is still free to spend.
+    let unspent = signed_spend(&mesh.nodes[2].key, &tokens[1]);
+    let fresh = post_spend(&http, mesh.url(0), SPEND_ROUTE, &unspent).await;
+    assert_eq!(fresh, (StatusCode::OK, Some(true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returning_issuer_takes_no_paid_spends_until_it_has_heard_from_the_others() {
+    let mut mesh = start_mesh(3).await;
+    let paid = mesh.tokens(TokenKind::Paid, 2).await;
+    let allowance = mesh.tokens(TokenKind::Allowance, 1).await;
+    mesh.wait_for_token_keys().await;
+    mesh.stop(0).await;
+    mesh.pay(1, &paid[..1]).await.unwrap();
+    mesh.stop(1).await;
+    mesh.stop(2).await;
+
+    // The issuer is back, but no other coordinator can say what was spent.
+    mesh.restart(0).await;
+    let http = reqwest::Client::new();
+    let another_node = signed_spend(&mesh.nodes[2].key, &paid[0]);
+    let too_early = post_spend(&http, mesh.url(0), SPEND_ROUTE, &another_node).await;
+    assert_eq!(too_early.0, StatusCode::SERVICE_UNAVAILABLE);
+    // An allowance token is recorded nowhere else, so it need not wait.
+    let own_node = signed_spend(&mesh.nodes[0].key, &allowance[0]);
+    let allowance_spend = post_spend(&http, mesh.url(0), SPEND_ROUTE, &own_node).await;
+    assert_eq!(allowance_spend, (StatusCode::OK, Some(true)));
+
+    // One recorder back is enough to know every spend that two of three
+    // said was made: it was recorded at both of the token's other recorders.
+    mesh.restart(1).await;
+    mesh.wait_until_taking_paid_spends(0, &paid[1]).await;
+    let after = post_spend(&http, mesh.url(0), SPEND_ROUTE, &another_node).await;
+    assert_eq!(after, (StatusCode::OK, Some(false)));
+}
+
+/// Serves `spends` to any request on `listener`, as a recorder that is not
+/// what it says it is would.
+fn serve_canned_spends(listener: TcpListener, spends: &RecordedSpends) -> JoinHandle<()> {
+    let body = serde_json::to_string(spends).unwrap();
+    let app = axum::Router::new().fallback(axum::routing::post(move || {
+        let body = body.clone();
+        async move { ([("content-type", "application/json")], body) }
+    }));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returning_issuer_does_not_believe_recorders_that_hand_over_forged_spends() {
+    let mut mesh = start_mesh(3).await;
+    let tokens = mesh.tokens(TokenKind::Paid, 4).await;
+    mesh.wait_for_token_keys().await;
+    mesh.stop(0).await;
+    mesh.stop(1).await;
+    mesh.stop(2).await;
+
+    // The two other recorders hand over one honest spend, one whose token
+    // signature was changed, and one whose request was changed after the
+    // node signed it.
+    let honest = signed_spend(&mesh.nodes[1].key, &tokens[0]);
+    let mut bad_token = tokens[1].clone();
+    bad_token.signature[0] ^= 1;
+    let bad_token_spend = signed_spend(&mesh.nodes[1].key, &bad_token);
+    let mut changed_request = signed_spend(&mesh.nodes[1].key, &tokens[2]);
+    changed_request.body.node_id = mesh.nodes[2].id;
+    let page = RecordedSpends {
+        spends: vec![honest, bad_token_spend, changed_request],
+        next: None,
+    };
+    let mut fakes = Vec::new();
+    for index in [1, 2] {
+        let address = mesh.coordinators[index].address;
+        let listener = TcpListener::bind(address).await.unwrap();
+        fakes.push(serve_canned_spends(listener, &page));
+    }
+
+    mesh.restart(0).await;
+    mesh.wait_until_taking_paid_spends(0, &tokens[3]).await;
+
+    // The genuine spend is in, so another node finds the token spent. The
+    // others were not, so the real spends of those tokens still go through.
+    let http = reqwest::Client::new();
+    let url = mesh.url(0);
+    let taken_in = signed_spend(&mesh.nodes[2].key, &tokens[0]);
+    let after_bad_token = signed_spend(&mesh.nodes[2].key, &tokens[1]);
+    let after_changed_request = signed_spend(&mesh.nodes[2].key, &tokens[2]);
+    assert_eq!(
+        post_spend(&http, url, SPEND_ROUTE, &taken_in).await,
+        (StatusCode::OK, Some(false))
+    );
+    assert_eq!(
+        post_spend(&http, url, SPEND_ROUTE, &after_bad_token).await,
+        (StatusCode::OK, Some(true))
+    );
+    assert_eq!(
+        post_spend(&http, url, SPEND_ROUTE, &after_changed_request).await,
+        (StatusCode::OK, Some(true))
+    );
+    for fake in fakes {
+        fake.abort();
+    }
 }

@@ -10,6 +10,13 @@
 //! records the token's message and the node that spent it, so no token is
 //! spent twice but a node that asks again is told the same as the first time;
 //! a month's spent list is deleted once its tokens can no longer be spent.
+//!
+//! The spent list also takes in spends that other coordinators recorded while
+//! this one was offline ([`TokenIssuer::take_in`]). Each spent token is
+//! marked as credited once the node's earnings for it were held, so a spend
+//! taken in is credited exactly once, whichever of the node's own request and
+//! the catch-up gets to it first. A small table remembers when the
+//! coordinator was last running, which is where catching up starts from.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -54,16 +61,33 @@ pub enum IssueError {
 /// What became of a token handed in to be spent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Spent {
-    /// It was valid and is spent now.
+    /// It was valid and is spent now, and the node's earnings for it are due:
+    /// either the token was not spent before, or it was taken in from other
+    /// recorders without earnings and the node has now asked for itself.
     Now,
-    /// The same node spent it before. The node is told it was spent now
-    /// again, since the other recorders may not have heard its first try, but
-    /// it earns nothing a second time.
+    /// The same node spent it before and was credited then. The node is told
+    /// it was spent now again, since the other recorders may not have heard
+    /// its first try, but it earns nothing a second time.
     Again,
     /// Another node spent it before.
     Before,
     /// Another coordinator issued it, its month is over, or its signature
     /// does not hold.
+    Invalid,
+}
+
+/// What became of a spend another recorder handed over.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TakenIn {
+    /// The token is spent by this node in the spent list, and its earnings
+    /// were not credited yet.
+    Uncredited,
+    /// The token is spent in the list already with its earnings credited, or
+    /// by another node, which wins since it was recorded here first.
+    Settled,
+    /// Not a spend of a valid paid token of this coordinator's: another
+    /// issuer's, an allowance token, a month that is over, a month with no
+    /// key here, or a signature that does not hold.
     Invalid,
 }
 
@@ -92,10 +116,18 @@ impl TokenIssuer {
                  tokens INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS spent (
-                 month   INTEGER NOT NULL,
-                 message BLOB NOT NULL,
-                 node_id TEXT NOT NULL,
+                 month    INTEGER NOT NULL,
+                 message  BLOB NOT NULL,
+                 node_id  TEXT NOT NULL,
+                 -- Whether the node's earnings for the token were held. Spends
+                 -- the node made here are credited at once; those taken in
+                 -- from other recorders wait until they are confirmed.
+                 credited INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (month, message)
+             );
+             CREATE TABLE IF NOT EXISTS last_seen (
+                 only_row INTEGER PRIMARY KEY CHECK (only_row = 0),
+                 at       INTEGER NOT NULL
              );",
         )?;
         Ok(TokenIssuer {
@@ -126,13 +158,7 @@ impl TokenIssuer {
         kind: TokenKind,
     ) -> rusqlite::Result<Option<Vec<u8>>> {
         let connection = self.connection.lock().await;
-        connection
-            .query_row(
-                "SELECT public_key FROM token_key WHERE month = ?1 AND kind = ?2",
-                params![month, kind.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
+        existing_public_key_of(&connection, month, kind)
     }
 
     /// Adds `tokens` to the balance of `email`, for tokens bought or earned.
@@ -304,13 +330,127 @@ impl TokenIssuer {
             params![token.month, token.message],
             |row| row.get(0),
         )?;
-        // A node whose answer was lost asks again. Telling it "before" would
-        // burn a token that only some of the recorders took.
-        if spent_by == node_id.to_string() {
-            return Ok(Spent::Again);
+        if spent_by != node_id.to_string() {
+            return Ok(Spent::Before);
         }
-        Ok(Spent::Before)
+        // A node whose answer was lost asks again. Telling it "before" would
+        // burn a token that only some of the recorders took. If the spend
+        // was taken in from them without earnings, the node's own request
+        // is what credits it.
+        let credited_now = connection.execute(
+            "UPDATE spent SET credited = 1
+             WHERE month = ?1 AND message = ?2 AND credited = 0",
+            params![token.month, token.message],
+        )?;
+        if credited_now == 1 {
+            return Ok(Spent::Now);
+        }
+        Ok(Spent::Again)
     }
+
+    /// Takes in a spend of `token` by `node_id` that another recorder held
+    /// while this coordinator was away, at `current_month`, if `token` is a
+    /// valid paid token of this coordinator's.
+    ///
+    /// The caller has checked the node's signature. The token is checked here
+    /// against this coordinator's own month key, never against anything the
+    /// recorder said, and a month with no key here is refused instead of
+    /// getting one made: no token of it can have been signed. The spend is
+    /// kept without credit; [`TokenIssuer::mark_credited`] says when the
+    /// caller credits it.
+    pub async fn take_in(
+        &self,
+        token: &Token,
+        node_id: &NodeId,
+        current_month: u64,
+    ) -> Result<TakenIn, IssueError> {
+        // Only paid tokens have recorders besides the issuer, and allowance
+        // tokens are not worth anything to other nodes.
+        if token.issuer != self.issuer || token.kind != TokenKind::Paid {
+            return Ok(TakenIn::Invalid);
+        }
+        let is_valid_month = token.month == current_month || token.month + 1 == current_month;
+        if !is_valid_month {
+            return Ok(TakenIn::Invalid);
+        }
+        let connection = self.connection.lock().await;
+        let Some(public_key) = existing_public_key_of(&connection, token.month, token.kind)? else {
+            return Ok(TakenIn::Invalid);
+        };
+        if !token.is_signed_by(&public_key) {
+            return Ok(TakenIn::Invalid);
+        }
+        connection.execute(
+            "INSERT OR IGNORE INTO spent (month, message, node_id, credited)
+             VALUES (?1, ?2, ?3, 0)",
+            params![token.month, token.message, node_id.to_string()],
+        )?;
+        let (spent_by, credited): (String, bool) = connection.query_row(
+            "SELECT node_id, credited FROM spent WHERE month = ?1 AND message = ?2",
+            params![token.month, token.message],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if spent_by == node_id.to_string() && !credited {
+            return Ok(TakenIn::Uncredited);
+        }
+        Ok(TakenIn::Settled)
+    }
+
+    /// Marks the spend by `node_id` of the token with `message` of `month` as
+    /// credited, and returns whether it was not yet, which is when the
+    /// caller holds the node's earnings. A spend is credited once, however
+    /// often this is asked.
+    pub async fn mark_credited(
+        &self,
+        month: u64,
+        message: &[u8; 32],
+        node_id: &NodeId,
+    ) -> rusqlite::Result<bool> {
+        let connection = self.connection.lock().await;
+        let marked = connection.execute(
+            "UPDATE spent SET credited = 1
+             WHERE month = ?1 AND message = ?2 AND node_id = ?3 AND credited = 0",
+            params![month, message, node_id.to_string()],
+        )?;
+        Ok(marked == 1)
+    }
+
+    /// When this coordinator last noted that it was running, in Unix
+    /// seconds, if it ever did.
+    pub async fn last_seen(&self) -> rusqlite::Result<Option<u64>> {
+        let connection = self.connection.lock().await;
+        connection
+            .query_row("SELECT at FROM last_seen WHERE only_row = 0", [], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    /// Notes that this coordinator was running at `now`.
+    pub async fn note_running(&self, now: u64) -> rusqlite::Result<()> {
+        let connection = self.connection.lock().await;
+        connection.execute(
+            "INSERT INTO last_seen (only_row, at) VALUES (0, ?1)
+             ON CONFLICT (only_row) DO UPDATE SET at = excluded.at",
+            params![now],
+        )?;
+        Ok(())
+    }
+}
+
+/// The public key of `month` and `kind` in DER, if one was made.
+fn existing_public_key_of(
+    connection: &Connection,
+    month: u64,
+    kind: TokenKind,
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    connection
+        .query_row(
+            "SELECT public_key FROM token_key WHERE month = ?1 AND kind = ?2",
+            params![month, kind.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
 }
 
 /// How many tokens of `kind` `email` took in `month`.
@@ -412,6 +552,14 @@ mod tests {
         NodeId::of(&[byte; 32])
     }
 
+    /// Whether marking the spend of `token` by `node_id` credited was news.
+    async fn mark_credited(issuer: &TokenIssuer, token: &Token, node_id: NodeId) -> bool {
+        issuer
+            .mark_credited(token.month, &token.message, &node_id)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn own_tokens_name_this_coordinator_and_spend_once() {
         let (_directory, issuer) = issuer();
@@ -453,6 +601,105 @@ mod tests {
             issuer.spend(&token, &node(1), 7).await.unwrap(),
             Spent::Invalid
         );
+    }
+
+    #[tokio::test]
+    async fn a_spend_taken_in_wins_the_token_and_is_credited_once() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+
+        let taken = issuer.take_in(&token, &node(1), 7).await.unwrap();
+        let taken_again = issuer.take_in(&token, &node(1), 7).await.unwrap();
+        // Another node finds the token spent, and is not credited for it.
+        let spent_by_another = issuer.spend(&token, &node(2), 7).await.unwrap();
+        let other_taken_in = issuer.take_in(&token, &node(2), 7).await.unwrap();
+
+        assert_eq!(taken, TakenIn::Uncredited);
+        assert_eq!(taken_again, TakenIn::Uncredited);
+        assert_eq!(spent_by_another, Spent::Before);
+        assert_eq!(other_taken_in, TakenIn::Settled);
+        // The first to credit it is the one that holds the earnings.
+        assert!(mark_credited(&issuer, &token, node(1)).await);
+        assert!(!mark_credited(&issuer, &token, node(1)).await);
+        assert!(!mark_credited(&issuer, &token, node(2)).await);
+        assert_eq!(
+            issuer.take_in(&token, &node(1), 7).await.unwrap(),
+            TakenIn::Settled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_asking_for_itself_credits_a_spend_that_was_taken_in() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+        issuer.take_in(&token, &node(1), 7).await.unwrap();
+
+        let first = issuer.spend(&token, &node(1), 7).await.unwrap();
+        let second = issuer.spend(&token, &node(1), 7).await.unwrap();
+
+        assert_eq!(first, Spent::Now);
+        assert_eq!(second, Spent::Again);
+        assert!(!mark_credited(&issuer, &token, node(1)).await);
+    }
+
+    #[tokio::test]
+    async fn a_spend_made_here_is_not_taken_in_for_credit_again() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+        issuer.spend(&token, &node(1), 7).await.unwrap();
+
+        let taken = issuer.take_in(&token, &node(1), 7).await.unwrap();
+
+        assert_eq!(taken, TakenIn::Settled);
+        assert!(!mark_credited(&issuer, &token, node(1)).await);
+    }
+
+    #[tokio::test]
+    async fn spends_of_tokens_that_are_not_valid_here_are_not_taken_in() {
+        let (_directory, issuer) = issuer();
+        let token = issuer.mint_own(7).await.unwrap();
+        let mut altered_signature = token.clone();
+        altered_signature.signature[0] ^= 1;
+        let mut other_issuer = token.clone();
+        other_issuer.issuer = CoordinatorKey([2; 32]);
+        let mut allowance = token.clone();
+        allowance.kind = TokenKind::Allowance;
+        let mut other_message = token.clone();
+        other_message.message[0] ^= 1;
+        let mut month_without_key = token.clone();
+        month_without_key.month = 8;
+
+        for invalid in [
+            &altered_signature,
+            &other_issuer,
+            &allowance,
+            &other_message,
+            &month_without_key,
+        ] {
+            let taken = issuer.take_in(invalid, &node(1), 8).await.unwrap();
+            assert_eq!(taken, TakenIn::Invalid);
+        }
+        // Month 7's tokens are over once month 9 begins.
+        assert_eq!(
+            issuer.take_in(&token, &node(1), 9).await.unwrap(),
+            TakenIn::Invalid
+        );
+        // None of them is in the spent list, and no key was made for a
+        // month that had none.
+        assert_eq!(issuer.spend(&token, &node(2), 7).await.unwrap(), Spent::Now);
+        let key = issuer.existing_public_key(8, TokenKind::Paid).await;
+        assert_eq!(key.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_time_it_was_last_running_is_kept() {
+        let (_directory, issuer) = issuer();
+        assert_eq!(issuer.last_seen().await.unwrap(), None);
+
+        issuer.note_running(100).await.unwrap();
+        issuer.note_running(250).await.unwrap();
+
+        assert_eq!(issuer.last_seen().await.unwrap(), Some(250));
     }
 
     #[tokio::test]

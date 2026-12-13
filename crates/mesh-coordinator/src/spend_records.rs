@@ -7,12 +7,15 @@
 //! spent list ([`crate::token_issuer`]); this is what the other two keep. Each
 //! record is the node's whole signed request, with the time it arrived, so the
 //! issuer can check every spend again when it comes back instead of taking a
-//! recorder's word for it.
+//! recorder's word for it ([`SpendRecords::recorded_for`] is what it reads
+//! them with, through [`crate::token_routes`]).
 
 use std::path::Path;
 
+use mesh_core::node_list::CoordinatorKey;
 use mesh_core::signed::Signed;
-use mesh_core::tokens::{SpendRequest, month_of};
+use mesh_core::tokens::{RecordedSpends, SpendRequest, month_of};
+use rusqlite::types::Type;
 use rusqlite::{Connection, params};
 use tokio::sync::Mutex;
 
@@ -99,6 +102,43 @@ impl SpendRecords {
         }
         Ok(Recorded::Before)
     }
+
+    /// The spends recorded for tokens of `issuer` at `since` (Unix seconds)
+    /// or later, at most `limit` of them, in the order they were recorded and
+    /// after the record numbered `after`.
+    ///
+    /// The answer's `next` is the `after` that asks for the following page,
+    /// and is set only when this page is full. Numbering by record rather
+    /// than by time keeps paging from stalling on many spends in one second.
+    pub async fn recorded_for(
+        &self,
+        issuer: &CoordinatorKey,
+        since: u64,
+        after: u64,
+        limit: usize,
+    ) -> rusqlite::Result<RecordedSpends> {
+        let connection = self.connection.lock().await;
+        let mut statement = connection.prepare(
+            "SELECT rowid, request FROM recorded_spends
+             WHERE issuer = ?1 AND recorded_at >= ?2 AND rowid > ?3
+             ORDER BY rowid LIMIT ?4",
+        )?;
+        let rows = statement.query_map(params![issuer.0, since, after, limit], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut spends = Vec::new();
+        let mut last_row = after;
+        for row in rows {
+            let (row_number, json) = row?;
+            let spend = serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+            })?;
+            spends.push(spend);
+            last_row = row_number;
+        }
+        let next = (spends.len() == limit).then_some(last_row);
+        Ok(RecordedSpends { spends, next })
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +223,63 @@ mod tests {
         let kept: Signed<SpendRequest> = serde_json::from_str(&json).unwrap();
         assert_eq!(kept, signed);
         assert_eq!(recorded_at, NOW);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_reads_only_its_own_spends_from_the_time_it_asks_for() {
+        let (_directory, records) = records();
+        let early = request(1, token(1, 1, 7));
+        let late = request(2, token(1, 2, 7));
+        records.record(&early, NOW).await.unwrap();
+        records.record(&late, NOW + 50).await.unwrap();
+        records
+            .record(&request(3, token(2, 3, 7)), NOW + 60)
+            .await
+            .unwrap();
+
+        let all = records
+            .recorded_for(&CoordinatorKey([1; 32]), NOW, 0, 10)
+            .await
+            .unwrap();
+        let since_late = records
+            .recorded_for(&CoordinatorKey([1; 32]), NOW + 50, 0, 10)
+            .await
+            .unwrap();
+
+        assert_eq!(all.spends, vec![early, late.clone()]);
+        assert_eq!(all.next, None);
+        assert_eq!(since_late.spends, vec![late]);
+    }
+
+    #[tokio::test]
+    async fn pages_follow_each_other_even_when_spends_share_a_second() {
+        let (_directory, records) = records();
+        for message in 0..5 {
+            records
+                .record(&request(1, token(1, message, 7)), NOW)
+                .await
+                .unwrap();
+        }
+        let issuer = CoordinatorKey([1; 32]);
+
+        let first = records.recorded_for(&issuer, NOW, 0, 2).await.unwrap();
+        let second = records
+            .recorded_for(&issuer, NOW, first.next.unwrap(), 2)
+            .await
+            .unwrap();
+        let third = records
+            .recorded_for(&issuer, NOW, second.next.unwrap(), 2)
+            .await
+            .unwrap();
+
+        let messages: Vec<u8> = [first.spends, second.spends, third.spends]
+            .concat()
+            .iter()
+            .map(|spend| spend.body.token.message[0])
+            .collect();
+        assert_eq!(messages, vec![0, 1, 2, 3, 4]);
+        // The last page is not full, so it says it is the last.
+        assert_eq!(third.next, None);
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ use mesh_core::signed::{Signed, SigningKey};
 use tokio::sync::Mutex;
 
 use crate::accounts::Accounts;
+use crate::catch_up::CatchUpGate;
 use crate::chunk_book::ChunkBook;
 use crate::chunk_routes;
 use crate::clock::unix_now;
@@ -56,6 +57,10 @@ pub struct Coordinator {
     pub spend_records: Arc<SpendRecords>,
     /// Those coordinators' token keys, read from the mesh.
     pub issuer_keys: Arc<IssuerKeys>,
+    /// Opens once this coordinator has taken in the spends that others
+    /// recorded of its tokens while it was away; paid tokens are not spent
+    /// here before.
+    pub catch_up: Arc<CatchUpGate>,
     /// The coordinator's key, which signs token keys and mailbox keys.
     pub key: SigningKey,
     pub latest: Arc<LatestSnapshot>,

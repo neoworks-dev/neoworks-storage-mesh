@@ -48,6 +48,10 @@
 //! - `POST /tokens/record` with the same request and response is how the
 //!   other recorders take a spend. They refuse the issuer's own tokens and
 //!   tokens they do not record.
+//! - `POST /tokens/recorded` with a [`RecordedSpendsQuery`] signed by the
+//!   issuer returns the [`RecordedSpends`] that recorder holds for the
+//!   issuer's tokens. This is how an issuer that was offline takes in the
+//!   spends it missed ([`RecordedSpendsQuery`] says what it does with them).
 
 use blind_rsa_signatures::{MessageRandomizer, PublicKeySha384PSSRandomized, Signature};
 use serde::{Deserialize, Serialize};
@@ -70,6 +74,12 @@ pub const SPEND_ROUTE: &str = "/tokens/spend";
 /// The route that records a spend at a coordinator other than the token's
 /// issuer.
 pub const RECORD_ROUTE: &str = "/tokens/record";
+/// The route that lists the spends a recorder holds for an issuer's tokens.
+pub const RECORDED_SPENDS_ROUTE: &str = "/tokens/recorded";
+
+/// The most spends one answer from [`RECORDED_SPENDS_ROUTE`] holds. A spend
+/// is about a kilobyte of JSON, so a page stays well under a megabyte.
+pub const MAX_RECORDED_SPENDS_PER_PAGE: usize = 500;
 
 /// How many coordinators besides the issuer record a paid token's spend.
 /// Two, so that three coordinators record each spend and a majority of two
@@ -279,6 +289,51 @@ pub struct SpendResponse {
     pub spent_now: bool,
 }
 
+/// Whether `request` carries the signature of the node it names.
+///
+/// Without the node's signature, anyone holding a token could spend it in a
+/// node's name, and allowance tokens would reach other nodes.
+pub fn is_signed_by_named_node(request: &Signed<SpendRequest>) -> bool {
+    request.verify().is_ok() && NodeId::of(&request.signer) == request.body.node_id
+}
+
+/// An issuer asking a recorder for the spends it holds of the issuer's
+/// tokens, signed with the issuer's coordinator key.
+///
+/// A coordinator that was offline sends this to the other coordinators when
+/// it returns, to take in the spends nodes made at them meanwhile. The
+/// signature is how the recorder knows the asker is the issuer: the spends
+/// say which node was paid by which token, which no one else needs to see.
+/// It names the recorder and the time so that a copy of the request cannot be
+/// replayed at another coordinator or much later.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedSpendsQuery {
+    /// The coordinator asked.
+    pub recorder: CoordinatorKey,
+    /// Only spends the recorder recorded at this Unix time or later.
+    pub since: u64,
+    /// Where the previous page ended, from [`RecordedSpends::next`]; 0 for
+    /// the first page.
+    pub after: u64,
+    /// When the request was signed, in Unix seconds.
+    pub signed_at: u64,
+}
+
+impl SignedBody for RecordedSpendsQuery {
+    const CONTEXT: &'static str = "neoworks-mesh recorded spends query v1";
+}
+
+/// A page of the spends a recorder holds, as the nodes signed them.
+///
+/// The asker must not take a recorder's word for any of them: it checks each
+/// node's signature and each token's signature itself.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RecordedSpends {
+    pub spends: Vec<Signed<SpendRequest>>,
+    /// The `after` of the query for the next page, when there may be more.
+    pub next: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +454,24 @@ mod tests {
         let token = token_of(9, 1, TokenKind::Paid);
 
         assert!(spend_recorders(&token, &list_of(5)).is_empty());
+    }
+
+    #[test]
+    fn a_spend_counts_only_when_the_node_it_names_signed_it() {
+        let node = SigningKey::from_bytes(&[4; 32]);
+        let other = SigningKey::from_bytes(&[5; 32]);
+        let body = SpendRequest {
+            node_id: NodeId::of(&node.verifying_key().to_bytes()),
+            token: token_of(1, 1, TokenKind::Paid),
+        };
+        let signed = Signed::sign(&node, body.clone());
+        let by_another_key = Signed::sign(&other, body);
+        let mut altered = signed.clone();
+        altered.body.token.month += 1;
+
+        assert!(is_signed_by_named_node(&signed));
+        assert!(!is_signed_by_named_node(&by_another_key));
+        assert!(!is_signed_by_named_node(&altered));
     }
 
     #[test]

@@ -148,7 +148,12 @@ async fn a_token_verifies_against_the_month_key_and_spends_once() {
             .all(|token| token.is_signed_by(&key.public_key))
     );
     assert!(spent_now(spend(&coordinator, &own_node(), &tokens[0]).await).await);
-    assert!(!spent_now(spend(&coordinator, &own_node(), &tokens[0]).await).await);
+    // The same node asking again is told the same, so that a lost answer can
+    // be retried; the token still pays it once.
+    assert!(spent_now(spend(&coordinator, &own_node(), &tokens[0]).await).await);
+    // Allowance tokens are not taken by any other node.
+    let by_another_node = spend(&coordinator, &other_node(), &tokens[0]).await;
+    assert_eq!(by_another_node.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

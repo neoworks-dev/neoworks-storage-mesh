@@ -1,7 +1,8 @@
 //! Token keys, issuing, spending and recording spends over HTTP;
 //! `mesh_core::tokens` describes the requests. The issuer takes spends of its
 //! own tokens ([`spend`]); the two other recorders of a token take them as
-//! records ([`record`]).
+//! records ([`record`]) and hand them back to the issuer when it asks
+//! ([`recorded`]).
 
 use std::net::SocketAddr;
 
@@ -10,12 +11,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use mesh_core::NodeId;
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList};
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{
-    ISSUE_ROUTE, IssueRequest, IssueResponse, MAX_ISSUE_PER_REQUEST, MICROTOKENS_PER_TOKEN,
-    MONTH_SECONDS, MONTH_TOKEN_KEY_ROUTE, RECORD_ROUTE, SPEND_ROUTE, SpendRequest, SpendResponse,
-    TOKEN_KEY_ROUTE, Token, TokenKey, TokenKind, month_of, spend_recorders,
+    ISSUE_ROUTE, IssueRequest, IssueResponse, MAX_ISSUE_PER_REQUEST, MAX_RECORDED_SPENDS_PER_PAGE,
+    MICROTOKENS_PER_TOKEN, MONTH_SECONDS, MONTH_TOKEN_KEY_ROUTE, RECORD_ROUTE,
+    RECORDED_SPENDS_ROUTE, RecordedSpendsQuery, SPEND_ROUTE, SpendRequest, SpendResponse,
+    TOKEN_KEY_ROUTE, Token, TokenKey, TokenKind, is_signed_by_named_node, month_of,
+    spend_recorders,
 };
 
 use crate::clock::unix_now;
@@ -32,6 +35,7 @@ pub fn routes() -> Router<Coordinator> {
         .route(ISSUE_ROUTE, post(issue))
         .route(SPEND_ROUTE, post(spend))
         .route(RECORD_ROUTE, post(record))
+        .route(RECORDED_SPENDS_ROUTE, post(recorded))
 }
 
 /// `GET /tokens/key/{kind}`: this month's signed key of that kind.
@@ -131,6 +135,15 @@ async fn spend(
         return refusal.into_response();
     }
     let SpendRequest { node_id, token } = &request.body;
+    // While spends that other recorders took are not taken in yet, this
+    // coordinator could say "spent now" for a token another node already
+    // spent, and the node asking would count it toward its majority.
+    // Allowance tokens are recorded nowhere else, so there is nothing to
+    // wait for.
+    if token.kind == TokenKind::Paid && !coordinator.catch_up.is_open() {
+        let reason = "this coordinator is taking in the spends recorded while it was away";
+        return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+    }
     // The allowance is storage on the coordinator's own nodes; other nodes
     // must not be able to collect it.
     if token.kind == TokenKind::Allowance && !coordinator.own_nodes.contains(node_id) {
@@ -200,17 +213,81 @@ async fn record(
     }
 }
 
+/// `POST /tokens/recorded`: the spends this coordinator recorded for the
+/// tokens of the coordinator that signed the request, a page at a time.
+async fn recorded(
+    State(coordinator): State<Coordinator>,
+    Json(query): Json<Signed<RecordedSpendsQuery>>,
+) -> Response {
+    let checked = check_recorded_query(
+        coordinator.own_key(),
+        coordinator.coordinators.as_deref(),
+        coordinator.max_record_age_seconds,
+        &query,
+        unix_now(),
+    );
+    if let Err(refusal) = checked {
+        return refusal.into_response();
+    }
+    let page = coordinator
+        .spend_records
+        .recorded_for(
+            &CoordinatorKey(query.signer),
+            query.body.since,
+            query.body.after,
+            MAX_RECORDED_SPENDS_PER_PAGE,
+        )
+        .await;
+    match page {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => {
+            eprintln!("spend records: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// A refusal: the status and the reason sent with it.
 type Refusal = (StatusCode, &'static str);
 
 /// Checks that `request` is signed by the node it names.
-///
-/// Without the node's signature, anyone holding a token could spend it in a
-/// node's name, and allowance tokens would reach other nodes.
 fn check_node_signature(request: &Signed<SpendRequest>) -> Result<(), Refusal> {
-    if request.verify().is_err() || NodeId::of(&request.signer) != request.body.node_id {
+    if !is_signed_by_named_node(request) {
         let reason = "the request is not signed by the node it names";
         return Err((StatusCode::BAD_REQUEST, reason));
+    }
+    Ok(())
+}
+
+/// Checks that `query` was signed by a coordinator on this one's list, for
+/// this coordinator, and just now.
+///
+/// Recorded spends say which node was paid by which token, which only the
+/// issuer has a use for, so anyone else is refused. The recorder's name and
+/// the time keep a copy of a request, which anyone on the path could make,
+/// from being replayed at another coordinator or much later.
+fn check_recorded_query(
+    own_key: CoordinatorKey,
+    coordinators: Option<&CoordinatorList>,
+    max_age_seconds: u64,
+    query: &Signed<RecordedSpendsQuery>,
+    now: u64,
+) -> Result<(), Refusal> {
+    if query.verify().is_err() {
+        return Err((StatusCode::BAD_REQUEST, "the request is not signed"));
+    }
+    if query.body.recorder != own_key {
+        let reason = "the request is for another coordinator";
+        return Err((StatusCode::BAD_REQUEST, reason));
+    }
+    if now.abs_diff(query.body.signed_at) > max_age_seconds {
+        let reason = "the request was signed too long ago or ahead of time";
+        return Err((StatusCode::BAD_REQUEST, reason));
+    }
+    let is_listed = coordinators.is_some_and(|list| list.contains(&CoordinatorKey(query.signer)));
+    if !is_listed {
+        let reason = "the request is not signed by a coordinator on the list";
+        return Err((StatusCode::FORBIDDEN, reason));
     }
     Ok(())
 }
@@ -271,4 +348,94 @@ async fn check_token(coordinator: &Coordinator, token: &Token, now: u64) -> Resu
 fn internal_error(error: IssueError) -> Response {
     eprintln!("tokens: {error}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use mesh_core::node_list::ListedCoordinator;
+    use mesh_core::signed::SigningKey;
+
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
+    const MAX_AGE: u64 = 600;
+
+    fn key_of(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn coordinator_key(seed: u8) -> CoordinatorKey {
+        CoordinatorKey(key_of(seed).verifying_key().to_bytes())
+    }
+
+    /// Coordinators 1, 2 and 3 are listed; this one is 2.
+    fn list() -> CoordinatorList {
+        CoordinatorList {
+            version: 1,
+            coordinators: (1..=3)
+                .map(|seed| ListedCoordinator {
+                    key: coordinator_key(seed),
+                    url: format!("http://127.0.0.1:{seed}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn query_by(signer: u8, recorder: u8, signed_at: u64) -> Signed<RecordedSpendsQuery> {
+        let body = RecordedSpendsQuery {
+            recorder: coordinator_key(recorder),
+            since: 0,
+            after: 0,
+            signed_at,
+        };
+        Signed::sign(&key_of(signer), body)
+    }
+
+    fn check(query: &Signed<RecordedSpendsQuery>, now: u64) -> Result<(), StatusCode> {
+        let list = list();
+        check_recorded_query(coordinator_key(2), Some(&list), MAX_AGE, query, now)
+            .map_err(|(status, _)| status)
+    }
+
+    #[test]
+    fn a_listed_coordinator_may_ask_for_what_was_recorded_for_it() {
+        assert_eq!(check(&query_by(1, 2, NOW), NOW), Ok(()));
+        // A clock a little off is allowed, either way.
+        assert_eq!(check(&query_by(1, 2, NOW - MAX_AGE), NOW), Ok(()));
+        assert_eq!(check(&query_by(1, 2, NOW + MAX_AGE), NOW), Ok(()));
+    }
+
+    #[test]
+    fn nobody_else_may_ask() {
+        // Signed by a key that is not a listed coordinator, such as a node's.
+        let stranger = query_by(9, 2, NOW);
+        assert_eq!(check(&stranger, NOW), Err(StatusCode::FORBIDDEN));
+
+        // With no list, no one is a coordinator.
+        let alone =
+            check_recorded_query(coordinator_key(2), None, MAX_AGE, &query_by(1, 2, NOW), NOW);
+        assert_eq!(
+            alone.map_err(|(status, _)| status),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[test]
+    fn a_request_changed_after_signing_is_refused() {
+        let mut changed = query_by(1, 2, NOW);
+        changed.body.since = 1;
+
+        assert_eq!(check(&changed, NOW), Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn a_copy_cannot_be_replayed_at_another_coordinator_or_later() {
+        let for_the_third = query_by(1, 3, NOW);
+        let old = query_by(1, 2, NOW);
+        let from_the_future = query_by(1, 2, NOW + MAX_AGE + 1);
+
+        assert_eq!(check(&for_the_third, NOW), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(check(&old, NOW + MAX_AGE + 1), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(check(&from_the_future, NOW), Err(StatusCode::BAD_REQUEST));
+    }
 }

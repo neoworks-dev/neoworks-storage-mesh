@@ -76,6 +76,11 @@ pub struct CoordinatorSettings {
     /// a token key of another coordinator that it did not find, when
     /// checking tokens it records spends of.
     pub issuer_key_retry: Duration,
+    /// How long a coordinator that is back waits before asking the other
+    /// coordinators that did not answer for the spends they recorded while it
+    /// was away. It does not answer new spends of paid tokens until enough
+    /// have ([`crate::catch_up`]).
+    pub catch_up_retry: Duration,
 }
 
 impl Default for CoordinatorSettings {
@@ -91,7 +96,10 @@ impl Default for CoordinatorSettings {
     /// again after 30 seconds. The issuer files its keys with every snapshot,
     /// so a key not found now is usually there within the hour, and 30
     /// seconds keeps a stream of bad tokens from making a read of the mesh
-    /// each while a new month's tokens wait only briefly.
+    /// each while a new month's tokens wait only briefly; a returning
+    /// coordinator asks the others that did not answer again every 10
+    /// seconds, since a node that gets no answer from it counts it as down
+    /// meanwhile.
     fn default() -> Self {
         CoordinatorSettings {
             probe_interval: Duration::from_secs(5 * 60),
@@ -116,6 +124,7 @@ impl Default for CoordinatorSettings {
             first_warning_after: Duration::from_secs(7 * 24 * 60 * 60),
             final_warning_before: Duration::from_secs(3 * 24 * 60 * 60),
             issuer_key_retry: Duration::from_secs(30),
+            catch_up_retry: Duration::from_secs(10),
         }
     }
 }

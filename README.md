@@ -57,6 +57,8 @@ Each token names the coordinator that issued it, and a node takes it once
 most of three coordinators say it was spent just now: the issuer and the two
 others that rank highest for the token. So paid tokens still work while their
 issuer is offline, and allowance tokens, which only the issuer takes, do not.
+An issuer that comes back first takes in the spends the others recorded
+meanwhile, checking each itself, and answers new ones after.
 Tokens can never be turned back into money. The issues track what comes
 next.
 

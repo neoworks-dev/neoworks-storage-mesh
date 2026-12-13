@@ -28,6 +28,8 @@
 //! With several coordinators, each spend is also recorded at two others,
 //! which check the token against the issuer's keys from the mesh
 //! ([`issuer_keys`]) and keep the node's signed request ([`spend_records`]).
+//! A coordinator that was offline takes in the spends the others recorded of
+//! its tokens before it answers new ones ([`catch_up`]).
 //! An account that stops taking
 //! tokens gets warned by email before its data expires. Accounts also file
 //! their mailbox key here, so others can look it up by email. Web pages,
@@ -39,6 +41,7 @@
 mod accounts;
 mod audit_log;
 mod audits;
+mod catch_up;
 mod chunk_book;
 mod chunk_routes;
 mod clock;
@@ -84,6 +87,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::accounts::Accounts;
 use crate::audit_log::AuditLog;
 use crate::audits::Auditor;
+use crate::catch_up::CatchUp;
 use crate::chunk_book::ChunkBook;
 use crate::earnings::Earnings;
 use crate::expiry_warnings::ExpiryWarnings;
@@ -243,6 +247,13 @@ pub async fn serve(
         coordinators: coordinators.clone(),
         unreachable_since: Mutex::new(HashMap::new()),
     };
+    let catch_up = CatchUp::new(
+        http.clone(),
+        data.key.clone(),
+        tokens.clone(),
+        earnings.clone(),
+        coordinators.clone(),
+    );
     let token_keys = TokenKeyPublisher {
         client: NodeClient::new().map_err(std::io::Error::other)?,
         tokens: tokens.clone(),
@@ -258,6 +269,7 @@ pub async fn serve(
         mailbox_keys: Arc::new(data.mailbox_keys),
         tokens: tokens.clone(),
         spend_records: Arc::new(data.spend_records),
+        catch_up: catch_up.gate(),
         issuer_keys: Arc::new(IssuerKeys::new(
             NodeClient::new().map_err(std::io::Error::other)?,
             latest.clone(),
@@ -286,6 +298,7 @@ pub async fn serve(
         () = speed_test::measure_forever(registry.clone(), measurements.clone(), settings.clone()) => Ok(()),
         () = repairs::repair_forever(repairer, settings.clone()) => Ok(()),
         () = audits::audit_forever(auditor, settings.clone()) => Ok(()),
+        () = catch_up.run_forever(settings.clone()) => Ok(()),
         () = earnings::pay_out_forever(earnings, registry.clone(), audits.clone(), tokens.clone(), settings.clone()) => Ok(()),
         () = expiry_warnings::warn_forever(data.warnings, tokens, settings.clone()) => Ok(()),
         () = price_book::price_forever(data.prices, data.key.clone(), latest.clone(), prices, settings.clone()) => Ok(()),
