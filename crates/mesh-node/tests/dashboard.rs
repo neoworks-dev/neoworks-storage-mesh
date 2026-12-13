@@ -2,15 +2,17 @@
 //! signing in and out, the API behind the session, and the files it serves.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use mesh_core::PieceId;
 use mesh_core::protocol::piece_path;
 use mesh_core::sign_in::KdfParams;
 use mesh_node::dashboard_api::{
-    ApiError, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest, NodeStatus, SESSION_ROUTE, SETUP_ROUTE,
-    STATUS_ROUTE, SessionStatus, SetupRequest,
+    ApiError, EARNINGS_ROUTE, EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest,
+    NodeStatus, OperatorSettings, RETURNS_ROUTE, SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE,
+    STATUS_ROUTE, SessionStatus, SettingsUpdate, SetupRequest,
 };
-use mesh_node::{DashboardSettings, NodeData, NodeSettings};
+use mesh_node::{DashboardSettings, NodeData, NodeSettings, OfferedCapacity};
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -58,9 +60,13 @@ async fn start_node(data_directory: &Path, files_directory: &Path) -> RunningNod
     let dashboard_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let piece_url = format!("http://{}", listener.local_addr().unwrap());
     let dashboard_url = format!("http://{}", dashboard_listener.local_addr().unwrap());
-    let mut dashboard =
-        DashboardSettings::new(data_directory.to_path_buf(), files_directory.to_path_buf());
-    dashboard.offered_bytes = Some(1_000);
+    let capacity = OfferedCapacity::open(data_directory, Some(1_000)).unwrap();
+    let mut dashboard = DashboardSettings::new(
+        data_directory.to_path_buf(),
+        files_directory.to_path_buf(),
+        Arc::new(capacity),
+    );
+    dashboard.allowed_hosts = vec!["nas.local".to_string()];
     // A cheap hash keeps the tests fast; real nodes use the default.
     dashboard.password_kdf = KdfParams {
         memory_kib: 8,
@@ -470,4 +476,225 @@ async fn a_node_without_a_dashboard_writes_no_setup_code() {
 
     assert_eq!(identity.status(), StatusCode::OK);
     assert!(!data.path().join("dashboard_setup_code").exists());
+}
+
+/// `GET path` on the dashboard, naming `host` in the `Host` header.
+async fn get_as_host(node: &RunningNode, path: &str, host: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}{path}", node.dashboard_url))
+        .header("host", host)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_that_names_another_site_is_refused() {
+    let (_data, files, node) = fresh_node().await;
+    std::fs::write(files.path().join("index.html"), "<p>the dashboard</p>").unwrap();
+
+    // What a rebound page sends: its own name, on the dashboard's port.
+    for path in [SESSION_ROUTE, STATUS_ROUTE, "/", "/app.js"] {
+        let refused = get_as_host(&node, path, "evil.example:7002").await;
+
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+        let body = refused.text().await.unwrap();
+        assert!(body.contains("--dashboard-allow-host"), "{body}");
+        assert!(!body.contains("<p>"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn localhost_addresses_and_allowed_names_are_answered() {
+    let (_data, _files, node) = fresh_node().await;
+    let port = node.dashboard_url.rsplit(':').next().unwrap().to_string();
+
+    // The test's own requests name the address too, as a browser would.
+    let own_address = get_with(&format!("{}{SESSION_ROUTE}", node.dashboard_url), None).await;
+    assert_eq!(own_address.status(), StatusCode::OK);
+    for host in [
+        format!("localhost:{port}"),
+        "LOCALHOST".to_string(),
+        format!("192.168.1.20:{port}"),
+        format!("[::1]:{port}"),
+        // Allowed when the node started.
+        format!("nas.local:{port}"),
+    ] {
+        let answered = get_as_host(&node, SESSION_ROUTE, &host).await;
+
+        assert_eq!(answered.status(), StatusCode::OK, "{host}");
+    }
+    let not_allowed = get_as_host(&node, SESSION_ROUTE, "other.local").await;
+    assert_eq!(not_allowed.status(), StatusCode::FORBIDDEN);
+}
+
+/// Sets the password of the node whose data is in `data_directory` and
+/// returns the session cookie.
+async fn signed_in(data_directory: &Path, node: &RunningNode) -> String {
+    cookie_of(&set_up(node, &setup_code_in(data_directory)).await)
+}
+
+async fn settings_of(node: &RunningNode, cookie: &str) -> OperatorSettings {
+    let url = format!("{}{SETTINGS_ROUTE}", node.dashboard_url);
+    let body = get_with(&url, Some(cookie)).await.bytes().await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn put_capacity(node: &RunningNode, cookie: &str, capacity_bytes: u64) -> reqwest::Response {
+    reqwest::Client::new()
+        .put(format!("{}{SETTINGS_ROUTE}", node.dashboard_url))
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&SettingsUpdate { capacity_bytes }).unwrap())
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn store_piece(node: &RunningNode, piece: Vec<u8>) {
+    let stored = reqwest::Client::new()
+        .put(format!(
+            "{}{}?lease_seconds=3600",
+            node.piece_url,
+            piece_path(&PieceId::of(&piece))
+        ))
+        .body(piece)
+        .send()
+        .await
+        .unwrap();
+    assert!(stored.status().is_success());
+}
+
+#[tokio::test]
+async fn the_offered_space_starts_at_the_flag_and_the_operator_changes_it() {
+    let (data, _files, node) = fresh_node().await;
+    let cookie = signed_in(data.path(), &node).await;
+    assert_eq!(
+        settings_of(&node, &cookie).await,
+        OperatorSettings {
+            capacity_bytes: Some(1_000),
+            used_bytes: 0
+        }
+    );
+
+    let changed = put_capacity(&node, &cookie, 5_000).await;
+
+    assert_eq!(changed.status(), StatusCode::OK);
+    let body = changed.bytes().await.unwrap();
+    let answer: OperatorSettings = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer.capacity_bytes, Some(5_000));
+    assert_eq!(settings_of(&node, &cookie).await, answer);
+    // The status shows the same space.
+    let url = format!("{}{STATUS_ROUTE}", node.dashboard_url);
+    let body = get_with(&url, Some(&cookie)).await.bytes().await.unwrap();
+    let status: NodeStatus = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status.offered_bytes, Some(5_000));
+    assert_eq!(status.free_bytes, Some(5_000));
+}
+
+#[tokio::test]
+async fn the_settings_need_a_session() {
+    let (data, _files, node) = fresh_node().await;
+    signed_in(data.path(), &node).await;
+
+    let read = get_with(&format!("{}{SETTINGS_ROUTE}", node.dashboard_url), None).await;
+    let written = put_capacity(&node, "mesh_session=0123456789abcdef", 5_000).await;
+
+    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(written.status(), StatusCode::UNAUTHORIZED);
+    // Nothing changed: the node still offers what the flag said.
+    let cookie = cookie_of(&log_in(&node, PASSWORD).await);
+    assert_eq!(
+        settings_of(&node, &cookie).await.capacity_bytes,
+        Some(1_000)
+    );
+}
+
+#[tokio::test]
+async fn the_offered_space_cannot_go_below_what_pieces_use() {
+    let (data, _files, node) = fresh_node().await;
+    let cookie = signed_in(data.path(), &node).await;
+    store_piece(&node, vec![7u8; 300]).await;
+
+    let too_little = put_capacity(&node, &cookie, 299).await;
+
+    assert_eq!(too_little.status(), StatusCode::CONFLICT);
+    let body: ApiError = serde_json::from_slice(&too_little.bytes().await.unwrap()).unwrap();
+    assert!(body.message.contains("300"), "{}", body.message);
+    assert_eq!(
+        settings_of(&node, &cookie).await,
+        OperatorSettings {
+            capacity_bytes: Some(1_000),
+            used_bytes: 300
+        }
+    );
+    // Exactly what pieces use is allowed.
+    assert_eq!(
+        put_capacity(&node, &cookie, 300).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_offered_space_survives_a_restart_and_beats_the_flag() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let node = start_node(data.path(), files.path()).await;
+    let cookie = signed_in(data.path(), &node).await;
+    assert_eq!(
+        put_capacity(&node, &cookie, 8_000).await.status(),
+        StatusCode::OK
+    );
+    node.stop();
+
+    // The node starts again with the same flag, 1,000 bytes.
+    let restarted = start_node(data.path(), files.path()).await;
+
+    let cookie = cookie_of(&log_in(&restarted, PASSWORD).await);
+    assert_eq!(
+        settings_of(&restarted, &cookie).await.capacity_bytes,
+        Some(8_000)
+    );
+}
+
+#[tokio::test]
+async fn a_node_without_a_coordinator_has_no_earnings_and_no_price() {
+    let (data, _files, node) = fresh_node().await;
+    let cookie = signed_in(data.path(), &node).await;
+    store_piece(&node, vec![7u8; 300]).await;
+
+    let earnings = get_with(
+        &format!("{}{EARNINGS_ROUTE}", node.dashboard_url),
+        Some(&cookie),
+    )
+    .await;
+    let returns = get_with(
+        &format!("{}{RETURNS_ROUTE}", node.dashboard_url),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(earnings.status(), StatusCode::CONFLICT);
+    assert_eq!(returns.status(), StatusCode::OK);
+    let returns: EstimatedReturns =
+        serde_json::from_slice(&returns.bytes().await.unwrap()).unwrap();
+    assert_eq!(returns.class, None);
+    assert_eq!(returns.tokens_per_tb_month, None);
+    assert_eq!(returns.estimated_microtokens_per_month_if_full, None);
+    assert_eq!(returns.estimated_microtokens_per_month_at_current_use, None);
+    assert_eq!(returns.offered_bytes, Some(1_000));
+    assert_eq!(returns.used_bytes, 300);
+    assert!(returns.note.contains("Estimates"));
+}
+
+#[tokio::test]
+async fn earnings_and_returns_need_a_session() {
+    let (data, _files, node) = fresh_node().await;
+    signed_in(data.path(), &node).await;
+
+    for route in [EARNINGS_ROUTE, RETURNS_ROUTE] {
+        let refused = get_with(&format!("{}{route}", node.dashboard_url), None).await;
+
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{route}");
+    }
 }

@@ -15,11 +15,12 @@
 //! The operator's dashboard is served on a port of its own, which should
 //! be reachable from the operator's machine or network only. On first start
 //! the node prints a one-time setup code, which the first visit exchanges for
-//! a password:
+//! a password. The dashboard answers only to `localhost` and IP addresses; to
+//! open it by a name on your network, allow the name:
 //!
 //! ```sh
 //! mesh-node --data ./data/node-1 --dashboard-listen 127.0.0.1:7002 \
-//!     --dashboard-files ./dashboard
+//!     --dashboard-files ./dashboard --dashboard-allow-host nas.local
 //! ```
 //!
 //! Pieces can live in an S3-compatible bucket instead of the data directory,
@@ -32,11 +33,15 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Args, Parser};
-use mesh_node::{Bucket, BucketSettings, DashboardSettings, NodeData, NodeSettings, Registration};
+use mesh_node::{
+    Bucket, BucketSettings, DashboardSettings, NodeData, NodeSettings, OfferedCapacity,
+    Registration,
+};
 use tokio::net::TcpListener;
 
 /// How often the node registers again, so a coordinator that lost its
@@ -69,6 +74,13 @@ struct Arguments {
     /// The directory with the dashboard's files.
     #[arg(long, default_value = "dashboard")]
     dashboard_files: PathBuf,
+    /// A name, besides `localhost` and IP addresses, that the dashboard
+    /// answers to, such as `nas.local` when you open it by a name on your
+    /// network. Without it the dashboard refuses requests that name it
+    /// otherwise, which keeps web pages from other sites from reaching it
+    /// (DNS rebinding). Can be given more than once.
+    #[arg(long)]
+    dashboard_allow_host: Vec<String>,
     #[command(flatten)]
     bucket: BucketArguments,
     #[command(flatten)]
@@ -134,7 +146,10 @@ struct RegistrationArguments {
     /// Where the node is, such as `de`.
     #[arg(long)]
     region: Option<String>,
-    /// How many gigabytes the node offers to store.
+    /// How many gigabytes the node offers to store. With a dashboard this is
+    /// only the first value: the node keeps the space offered in its data
+    /// directory, the dashboard changes it there, and this flag is ignored
+    /// from then on.
     #[arg(long)]
     capacity_gb: Option<u64>,
     /// The email of the account the node's earnings for hosting go to.
@@ -180,18 +195,37 @@ async fn main() -> anyhow::Result<()> {
     println!("node {}", data.identity().node_id);
     println!("listening on http://{}", arguments.listen);
     let key = data.key.clone();
+    let flag_capacity_bytes = arguments
+        .registration
+        .capacity_gb
+        .map(|capacity_gb| capacity_gb * 1_000_000_000);
+    // Only a dashboard changes the space offered, and keeps the change; a
+    // node without one follows its flag.
+    let capacity = match arguments.dashboard_listen {
+        Some(_) => {
+            OfferedCapacity::open(&arguments.data, flag_capacity_bytes).with_context(|| {
+                format!(
+                    "opening the offered capacity in {}",
+                    arguments.data.display()
+                )
+            })?
+        }
+        None => OfferedCapacity::in_memory(flag_capacity_bytes),
+    };
+    let capacity = Arc::new(capacity);
     let dashboard = match arguments.dashboard_listen {
         Some(address) => {
             let listener = TcpListener::bind(address)
                 .await
                 .with_context(|| format!("listening for the dashboard on {address}"))?;
             println!("dashboard on http://{address}");
-            let mut dashboard_settings =
-                DashboardSettings::new(arguments.data.clone(), arguments.dashboard_files);
-            dashboard_settings.offered_bytes = arguments
-                .registration
-                .capacity_gb
-                .map(|capacity_gb| capacity_gb * 1_000_000_000);
+            let mut dashboard_settings = DashboardSettings::new(
+                arguments.data.clone(),
+                arguments.dashboard_files,
+                capacity.clone(),
+            );
+            dashboard_settings.coordinator = arguments.registration.coordinator.clone();
+            dashboard_settings.allowed_hosts = arguments.dashboard_allow_host;
             Some((listener, dashboard_settings))
         }
         None => None,
@@ -217,7 +251,7 @@ async fn main() -> anyhow::Result<()> {
     // reaches it even if it comes before the server starts accepting.
     tokio::select! {
         result = server => result?,
-        () = mesh_node::register_forever(key, registration, REGISTRATION_INTERVAL) => {}
+        () = mesh_node::register_forever(key, registration, REGISTRATION_INTERVAL, capacity) => {}
     }
     Ok(())
 }

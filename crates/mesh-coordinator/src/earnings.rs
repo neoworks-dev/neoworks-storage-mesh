@@ -1,12 +1,13 @@
 //! What node operators have earned, in `<data>/earnings.sqlite3`
 //! (`mesh_core::earnings` describes the rules).
 //!
-//! Four tables:
+//! Five tables:
 //!
 //! - `held`: the value of each paid token a node spent, in millionths of a
 //!   token, paid out evenly between `start` and `end`.
 //! - `unpaid`: what each node earned but has not been credited yet, because
 //!   it is less than a whole token or the node names no operator.
+//! - `paid`: what has been credited to each node's operator so far.
 //! - `operator`: the account each node's earnings go to.
 //! - `repair_pool`: what nodes that were down did not earn, which pays for
 //!   repairing what they held.
@@ -21,6 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mesh_core::NodeId;
+use mesh_core::earnings::NodeEarnings;
 use mesh_core::sign_in::normalize_email;
 use mesh_core::tokens::MICROTOKENS_PER_TOKEN;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -78,6 +80,10 @@ impl Earnings {
                  released_micro INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS unpaid (
+                 node_id TEXT PRIMARY KEY,
+                 micro   INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS paid (
                  node_id TEXT PRIMARY KEY,
                  micro   INTEGER NOT NULL
              );
@@ -236,6 +242,11 @@ impl Earnings {
                 "UPDATE unpaid SET micro = micro - ?2 WHERE node_id = ?1",
                 params![node_id, tokens * MICROTOKENS_PER_TOKEN],
             )?;
+            transaction.execute(
+                "INSERT INTO paid (node_id, micro) VALUES (?1, ?2)
+                 ON CONFLICT (node_id) DO UPDATE SET micro = micro + excluded.micro",
+                params![node_id, tokens * MICROTOKENS_PER_TOKEN],
+            )?;
             // Only `settle` writes this table, from parsed ids.
             if let Ok(node_id) = node_id.parse() {
                 payouts.push(Payout {
@@ -252,16 +263,62 @@ impl Earnings {
     /// Puts `payout` back into the node's unpaid earnings, after crediting
     /// it failed.
     pub async fn give_back(&self, payout: &Payout) -> rusqlite::Result<()> {
-        let connection = self.connection.lock().await;
-        connection.execute(
+        let mut connection = self.connection.lock().await;
+        let micro = payout.tokens * MICROTOKENS_PER_TOKEN;
+        // One transaction, so the tokens are never counted as both credited
+        // and waiting.
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "INSERT INTO unpaid (node_id, micro) VALUES (?1, ?2)
              ON CONFLICT (node_id) DO UPDATE SET micro = micro + excluded.micro",
-            params![
-                payout.node_id.to_string(),
-                payout.tokens * MICROTOKENS_PER_TOKEN
-            ],
+            params![payout.node_id.to_string(), micro],
         )?;
-        Ok(())
+        transaction.execute(
+            "UPDATE paid SET micro = micro - ?2 WHERE node_id = ?1",
+            params![payout.node_id.to_string(), micro],
+        )?;
+        transaction.commit()
+    }
+
+    /// What `node_id` has earned: what is still held, what was released and
+    /// what of that was credited to its operator.
+    pub async fn of_node(&self, node_id: &NodeId) -> rusqlite::Result<NodeEarnings> {
+        let node_id_text = node_id.to_string();
+        let connection = self.connection.lock().await;
+        let held_micro: u64 = connection.query_row(
+            "SELECT COALESCE(SUM(total_micro - released_micro), 0) FROM held WHERE node_id = ?1",
+            params![node_id_text],
+            |row| row.get(0),
+        )?;
+        let waiting_micro = connection
+            .query_row(
+                "SELECT micro FROM unpaid WHERE node_id = ?1",
+                params![node_id_text],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let credited_micro = connection
+            .query_row(
+                "SELECT micro FROM paid WHERE node_id = ?1",
+                params![node_id_text],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let operator_email = connection
+            .query_row(
+                "SELECT email FROM operator WHERE node_id = ?1",
+                params![node_id_text],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(NodeEarnings {
+            held_microtokens: held_micro,
+            released_microtokens: waiting_micro + credited_micro,
+            credited_microtokens: credited_micro,
+            operator_email,
+        })
     }
 
     /// Takes up to `micro` millionths of a token out of the repair pool, to
@@ -422,6 +479,54 @@ mod tests {
             }]
         );
         assert_eq!(earnings.unpaid(&node(1)).await.unwrap(), 500_000);
+    }
+
+    #[tokio::test]
+    async fn what_a_node_earned_is_held_then_released_then_credited() {
+        let (_directory, earnings) = earnings();
+        earnings.hold(&node(1), 3_000_000, 0, 100).await.unwrap();
+        earnings.hold(&node(2), 9_000_000, 0, 100).await.unwrap();
+        earnings.link(&node(1), "op@example.org", 5).await.unwrap();
+
+        let before = earnings.of_node(&node(1)).await.unwrap();
+        earnings
+            .settle(50, &HashSet::from([node(1), node(2)]))
+            .await
+            .unwrap();
+        let released = earnings.of_node(&node(1)).await.unwrap();
+        let payouts = earnings.take_payouts().await.unwrap();
+        let credited = earnings.of_node(&node(1)).await.unwrap();
+        earnings.give_back(&payouts[0]).await.unwrap();
+        let given_back = earnings.of_node(&node(1)).await.unwrap();
+
+        let nothing_credited = |held_microtokens, released_microtokens| NodeEarnings {
+            held_microtokens,
+            released_microtokens,
+            credited_microtokens: 0,
+            operator_email: Some("op@example.org".into()),
+        };
+        assert_eq!(before, nothing_credited(3_000_000, 0));
+        assert_eq!(released, nothing_credited(1_500_000, 1_500_000));
+        // One whole token is credited; the half token left waits.
+        assert_eq!(
+            credited,
+            NodeEarnings {
+                credited_microtokens: 1_000_000,
+                ..nothing_credited(1_500_000, 1_500_000)
+            }
+        );
+        // A credit that failed leaves the tokens waiting again.
+        assert_eq!(given_back, nothing_credited(1_500_000, 1_500_000));
+        // Another node's earnings are not counted, and a node nobody knows has none.
+        assert_eq!(
+            earnings.of_node(&node(3)).await.unwrap(),
+            NodeEarnings {
+                held_microtokens: 0,
+                released_microtokens: 0,
+                credited_microtokens: 0,
+                operator_email: None,
+            }
+        );
     }
 
     #[tokio::test]

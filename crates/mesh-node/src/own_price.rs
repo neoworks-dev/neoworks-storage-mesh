@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mesh_core::NodeId;
 use mesh_core::node_list::NodeSnapshot;
-use mesh_core::prices::{PRICES_ROUTE, PriceTable};
+use mesh_core::prices::{ClassPrice, PRICES_ROUTE, PriceTable};
 use mesh_core::protocol::NODE_LIST_ROUTE;
 use mesh_core::signed::{Signed, SignedBody};
 use tokio::sync::Mutex;
@@ -27,7 +27,7 @@ pub(crate) struct OwnPrice {
     coordinator: String,
     node_id: NodeId,
     http: reqwest::Client,
-    last: Mutex<Option<(Instant, Option<u64>)>>,
+    last: Mutex<Option<(Instant, Option<ClassPrice>)>>,
 }
 
 impl OwnPrice {
@@ -45,24 +45,31 @@ impl OwnPrice {
     /// coordinator lists no price for it: it is not registered, not
     /// reliable enough for any class, or the coordinator can't be reached.
     pub(crate) async fn tokens_per_tb_month(&self) -> Option<u64> {
+        let class_price = self.class_price().await?;
+        Some(class_price.tokens_per_tb_month)
+    }
+
+    /// The node's class and that class's price, or `None` in the cases
+    /// [`tokens_per_tb_month`](Self::tokens_per_tb_month) lists.
+    pub(crate) async fn class_price(&self) -> Option<ClassPrice> {
         // Held while looking up, so uploads arriving meanwhile wait for this
         // lookup instead of each starting their own.
         let mut last = self.last.lock().await;
-        if let Some((looked_up_at, price)) = *last {
-            let kept_for = match price {
+        if let Some((looked_up_at, class_price)) = &*last {
+            let kept_for = match class_price {
                 Some(_) => PRICE_KEPT_FOR,
                 None => NO_PRICE_KEPT_FOR,
             };
             if looked_up_at.elapsed() < kept_for {
-                return price;
+                return class_price.clone();
             }
         }
-        let price = self.look_up().await;
-        *last = Some((Instant::now(), price));
-        price
+        let class_price = self.look_up().await;
+        *last = Some((Instant::now(), class_price.clone()));
+        class_price
     }
 
-    async fn look_up(&self) -> Option<u64> {
+    async fn look_up(&self) -> Option<ClassPrice> {
         let snapshot: Signed<NodeSnapshot> = self.fetch(NODE_LIST_ROUTE).await?;
         let table: Signed<PriceTable> = self.fetch(PRICES_ROUTE).await?;
         // The node trusts its coordinator already, since that is where it
@@ -77,7 +84,12 @@ impl OwnPrice {
             .nodes
             .iter()
             .find(|node| node.record.body.node_id == self.node_id)?;
-        table.body.price_of_node(listed)
+        let class = table.body.class_of(listed)?;
+        let tokens_per_tb_month = table.body.price_of(class)?;
+        Some(ClassPrice {
+            class,
+            tokens_per_tb_month,
+        })
     }
 
     async fn fetch<T: SignedBody>(&self, route: &str) -> Option<Signed<T>> {

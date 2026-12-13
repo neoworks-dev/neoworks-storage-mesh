@@ -22,6 +22,7 @@ pub mod dashboard_api;
 mod dashboard_auth;
 mod dashboard_credentials;
 mod dashboard_files;
+mod dashboard_hosts;
 mod dashboard_sessions;
 mod dashboard_throttle;
 mod lease_table;
@@ -30,11 +31,14 @@ mod mailbox_senders;
 mod mailbox_store;
 mod node_data;
 mod node_key;
+mod offered_capacity;
+mod own_earnings;
 mod own_price;
 mod piece_directory;
 mod piece_store;
 mod pointer_store;
 mod registration;
+mod returns_estimate;
 mod routes;
 mod settings;
 mod speed_test;
@@ -48,6 +52,7 @@ pub use dashboard::DashboardSettings;
 pub use mailbox_store::{Appended, MailboxStore};
 pub use node_data::{NodeData, OpenError};
 pub use node_key::NodeKeyError;
+pub use offered_capacity::{CapacityError, OfferedCapacity};
 pub use piece_store::{ChallengeAnswer, PieceStore, StoreError};
 pub use pointer_store::{PointerPut, PointerStore, PointerStoreError};
 pub use registration::{Registration, RegistrationError, register, register_forever};
@@ -105,7 +110,7 @@ async fn run(
         pointers.clone(),
         tabs.clone(),
         mailboxes.clone(),
-        data.key,
+        data.key.clone(),
         &settings,
     );
     // Contact mailboxes count messages by the address that sent them.
@@ -117,7 +122,13 @@ async fn run(
         let Some((dashboard_listener, dashboard_settings)) = dashboard else {
             return std::future::pending().await;
         };
-        dashboard::serve(dashboard_listener, pieces.clone(), dashboard_settings).await
+        dashboard::serve(
+            dashboard_listener,
+            pieces.clone(),
+            data.key,
+            dashboard_settings,
+        )
+        .await
     };
     let stores = sweep::Swept {
         pieces: pieces.clone(),

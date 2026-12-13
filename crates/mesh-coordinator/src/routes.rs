@@ -1,6 +1,7 @@
-//! The coordinator's HTTP interface: nodes register and name their operator,
-//! clients fetch the node list and the prices and register chunks for repair
-//! ([`chunk_routes`]), people sign up and sign in ([`sign_in_routes`]),
+//! The coordinator's HTTP interface: nodes register, name their operator and
+//! ask what they earned, clients fetch the node list and the prices and
+//! register chunks for repair ([`chunk_routes`]), people sign up and sign in
+//! ([`sign_in_routes`]),
 //! they find each other's mailbox keys ([`mailbox_key_routes`]), and web
 //! pages reach nodes through the gateway ([`gateway`]).
 
@@ -12,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mesh_core::NodeId;
-use mesh_core::earnings::{OPERATOR_ROUTE, OperatorClaim};
+use mesh_core::earnings::{EARNINGS_ROUTE, EarningsRequest, OPERATOR_ROUTE, OperatorClaim};
 use mesh_core::node_list::{CoordinatorList, NodeRecord};
 use mesh_core::prices::PRICES_ROUTE;
 use mesh_core::protocol::{NODE_LIST_ROUTE, REGISTER_ROUTE};
@@ -70,6 +71,7 @@ pub fn router(coordinator: Coordinator) -> Router {
     Router::new()
         .route(REGISTER_ROUTE, post(register))
         .route(OPERATOR_ROUTE, post(claim_operator))
+        .route(EARNINGS_ROUTE, post(node_earnings))
         .route(NODE_LIST_ROUTE, get(node_list))
         .route(PRICES_ROUTE, get(prices))
         .merge(sign_in_routes::routes())
@@ -135,6 +137,31 @@ async fn claim_operator(
             let reason = "a claim of this node signed at the same time or later is held";
             (StatusCode::CONFLICT, reason).into_response()
         }
+        Err(error) => internal_error(error),
+    }
+}
+
+/// `POST /nodes/earnings`: what the node that signed the request has earned.
+/// It reads and changes nothing; it is a `POST` for the signature in its body.
+async fn node_earnings(
+    State(coordinator): State<Coordinator>,
+    Json(request): Json<Signed<EarningsRequest>>,
+) -> Response {
+    // Only the node itself may read its earnings and the email of the
+    // account they go to.
+    if request.verify().is_err() || NodeId::of(&request.signer) != request.body.node_id {
+        let reason = "the request is not signed by the node it names";
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    // A request someone recorded stops working after a few minutes, rather
+    // than letting them read the node's earnings for good.
+    let age = unix_now().abs_diff(request.body.signed_at);
+    if age > coordinator.max_record_age_seconds {
+        let reason = format!("the request was signed {age} seconds from now");
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    match coordinator.earnings.of_node(&request.body.node_id).await {
+        Ok(earnings) => Json(earnings).into_response(),
         Err(error) => internal_error(error),
     }
 }

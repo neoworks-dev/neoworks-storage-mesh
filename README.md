@@ -225,6 +225,25 @@ stops working. Later visits sign in with the password. The files in
 `--dashboard-files` are the dashboard's pages; until they are there, the node
 shows a placeholder.
 
+The dashboard answers only to requests that name it as `localhost` or by an
+IP address, such as `http://192.168.1.20:7101`. A web page on another site
+can make your browser send requests to an address on your network under a
+name of its own (DNS rebinding), and refusing every other name stops that. To
+open the dashboard by a name on your network, allow it:
+
+```sh
+target/release/mesh-node --data data/node-1 --dashboard-listen 0.0.0.0:7101 \
+  --dashboard-allow-host nas.local
+```
+
+The dashboard shows the space the node offers and lets you change it, never
+below what pieces already take. The node keeps the change in its data
+directory and tells its coordinator at once. From then on `--capacity-gb` is
+ignored: it only sets the first value. It also shows what the node earned,
+which the coordinator keeps and tells the node when the node asks with its
+key, and what the space offered would earn at the node's price. Those
+returns are estimates, and the dashboard says so.
+
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE). Node locations come from IP

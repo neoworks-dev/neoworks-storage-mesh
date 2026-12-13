@@ -6,6 +6,7 @@
 //! the one the node is reached at from outside. A node with an operator also
 //! names the operator's account, so what it earns for hosting goes there.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_core::NodeId;
@@ -16,6 +17,7 @@ use mesh_core::signed::{Signed, SignedBody, SigningKey};
 use reqwest::StatusCode;
 
 use crate::clock::unix_now;
+use crate::offered_capacity::OfferedCapacity;
 
 /// What a node tells its coordinator about itself.
 #[derive(Clone, Debug)]
@@ -99,12 +101,30 @@ async fn post_signed<T: SignedBody>(
 }
 
 /// Registers the node every `interval`, forever, so a coordinator that lost
-/// its registry or a node that moved is caught up within one interval.
-pub async fn register_forever(key: SigningKey, registration: Registration, interval: Duration) {
+/// its registry or a node that moved is caught up within one interval. The
+/// node also registers as soon as `capacity` changes, and always with the
+/// space `capacity` holds rather than the one in `registration`, so the
+/// coordinator lists what the operator offers now.
+pub async fn register_forever(
+    key: SigningKey,
+    registration: Registration,
+    interval: Duration,
+    capacity: Arc<OfferedCapacity>,
+) {
     let http = reqwest::Client::new();
     let mut timer = tokio::time::interval(interval);
+    let mut capacity_changes = capacity.subscribe();
     loop {
-        timer.tick().await;
+        tokio::select! {
+            _ = timer.tick() => {}
+            // Fails only when the sender is dropped, and `capacity` keeps it
+            // alive here.
+            _ = capacity_changes.changed() => {}
+        }
+        let mut registration = registration.clone();
+        if let Some(capacity_bytes) = capacity.bytes() {
+            registration.capacity_bytes = capacity_bytes;
+        }
         match register(&http, &key, &registration).await {
             Ok(()) => println!("registered with {}", registration.coordinator),
             Err(error) => eprintln!("registration: {error}"),

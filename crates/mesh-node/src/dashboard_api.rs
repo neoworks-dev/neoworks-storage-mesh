@@ -16,10 +16,30 @@
 //!   answers `204 No Content`.
 //! - `GET /api/status` returns a [`NodeStatus`], and `401 Unauthorized`
 //!   without a session.
+//! - `GET /api/settings` returns the [`OperatorSettings`], and `PUT
+//!   /api/settings` takes a [`SettingsUpdate`], keeps it and returns the new
+//!   [`OperatorSettings`]. It answers `409 Conflict` when the node's pieces
+//!   already take more space than the update offers.
+//! - `GET /api/earnings` returns the [`TokenEarnings`] the coordinator keeps
+//!   for the node. It answers `409 Conflict` when the node has no
+//!   coordinator, and `502 Bad Gateway` when the coordinator cannot be
+//!   reached or refuses.
+//! - `GET /api/returns` returns the [`EstimatedReturns`]: the node's price
+//!   class and what the space it offers would earn at that price.
 //!
-//! Setup and login answer `429 Too Many Requests` with a `Retry-After`
-//! header in seconds after too many failed attempts in a row.
+//! Everything but `/api/session`, `/api/setup` and `/api/login` needs a
+//! session. Setup and login answer `429 Too Many Requests` with a
+//! `Retry-After` header in seconds after too many failed attempts in a row.
+//!
+//! Every request must name the dashboard in its `Host` header, as
+//! [`dashboard_hosts`](crate::dashboard_hosts) says, or it is refused with
+//! `403 Forbidden` and an [`ApiError`].
+//!
+//! Token amounts are in millionths of a token, so that a month's share of a
+//! small piece is not rounded to nothing; a token is worth 0.1 euro cents.
+//! A TB is 10^12 bytes.
 
+use mesh_core::prices::NodeClass;
 use serde::{Deserialize, Serialize};
 
 /// The route that says whether setup is done and whether the request is
@@ -33,6 +53,12 @@ pub const LOGIN_ROUTE: &str = "/api/login";
 pub const LOGOUT_ROUTE: &str = "/api/logout";
 /// The route with the node's numbers.
 pub const STATUS_ROUTE: &str = "/api/status";
+/// The route with the settings the operator can change.
+pub const SETTINGS_ROUTE: &str = "/api/settings";
+/// The route with what the node earned.
+pub const EARNINGS_ROUTE: &str = "/api/earnings";
+/// The route with what the node would earn.
+pub const RETURNS_ROUTE: &str = "/api/returns";
 
 /// The name of the session cookie.
 pub const SESSION_COOKIE: &str = "mesh_session";
@@ -88,6 +114,79 @@ pub struct NodeStatus {
     /// Seconds since the node started.
     pub uptime_seconds: u64,
 }
+
+/// What the operator can change, and what limits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorSettings {
+    /// The bytes the operator offers to store, when the node was told. The
+    /// node tells its coordinator, which prices the node's class by how
+    /// full the class's offered space is.
+    pub capacity_bytes: Option<u64>,
+    /// The bytes all pieces take together, which `capacity_bytes` cannot go
+    /// below.
+    pub used_bytes: u64,
+}
+
+/// The new settings the operator asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsUpdate {
+    /// The bytes to offer from now on, at least what pieces take now.
+    pub capacity_bytes: u64,
+}
+
+/// What the node has earned from the tokens users spent on it, as the
+/// coordinator counts it. A spent token's value is held and released evenly
+/// over the month its tab lasts, for as long as the node stays up and passes
+/// audits, and released value is credited to the operator's account in whole
+/// tokens. What the node earned in all is `held + released`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenEarnings {
+    /// Held until the months of the tabs end, and not released yet.
+    pub held_microtokens: u64,
+    /// Released to the node, whether credited to the operator yet or not.
+    pub released_microtokens: u64,
+    /// The part of the released tokens credited to the operator's account,
+    /// which the operator can spend on storage. The account's own balance
+    /// shows what is left after spending.
+    pub spendable_microtokens: u64,
+    /// The email of the account the earnings go to, if the node named one.
+    /// Without one, released tokens wait at the coordinator.
+    pub operator_email: Option<String>,
+}
+
+/// What the node's space would earn at its price. The price and the numbers
+/// about the node's space are facts; the two `estimated_` amounts are
+/// estimates, and `note` says so in words for the person at the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EstimatedReturns {
+    /// The class the coordinator lists the node in, or `None` while it lists
+    /// none: the node is not registered yet, not reliable enough for any
+    /// class, or the coordinator cannot be reached.
+    pub class: Option<NodeClass>,
+    /// What storing on the node costs users now, in whole tokens per TB of
+    /// pieces and month. Prices change once a day.
+    pub tokens_per_tb_month: Option<u64>,
+    /// The bytes the operator offers, when the node was told.
+    pub offered_bytes: Option<u64>,
+    /// The bytes all pieces take together now.
+    pub used_bytes: u64,
+    /// An estimate of a month's earnings if users filled all the offered
+    /// space at today's price: the price times the offered TB. `None`
+    /// without a price or offered space.
+    pub estimated_microtokens_per_month_if_full: Option<u64>,
+    /// An estimate of a month's earnings if the space in use now stayed in
+    /// use at today's price: the price times the used TB. `None` without a
+    /// price.
+    pub estimated_microtokens_per_month_at_current_use: Option<u64>,
+    /// What the estimates leave out, in words.
+    pub note: String,
+}
+
+/// What [`EstimatedReturns::note`] says.
+pub const ESTIMATE_NOTE: &str = "Estimates, not promises. They multiply today's price by the space \
+     offered, or by the space in use now. Prices move once a day with how full the class is, \
+     the node earns only while it stays up and passes audits, and users pay for storage \
+     over the month, so what arrives in a month differs.";
 
 /// Why a request failed, in words for the person at the dashboard.
 #[derive(Debug, Serialize, Deserialize)]

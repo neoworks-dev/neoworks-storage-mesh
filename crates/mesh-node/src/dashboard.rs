@@ -11,35 +11,54 @@
 //! The frontend's files are served as they are
 //! ([`dashboard_files`](crate::dashboard_files)), and the data it shows comes
 //! from the JSON API under `/api/` that [`dashboard_api`](crate::dashboard_api)
-//! describes. Everything in the API but signing in needs a session.
+//! describes. Everything in the API but signing in needs a session, and every
+//! request needs a `Host` the dashboard answers to
+//! ([`dashboard_hosts`](crate::dashboard_hosts)).
+//!
+//! What the node earned and what it would earn are the coordinator's to say,
+//! so the dashboard asks it ([`own_earnings`](crate::own_earnings),
+//! [`own_price`](crate::own_price)) and keeps its answers for a while.
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use mesh_core::NodeId;
 use mesh_core::sign_in::KdfParams;
+use mesh_core::signed::SigningKey;
 use tokio::net::TcpListener;
 
 use crate::clock::unix_now;
 use crate::dashboard_api::{
-    ApiError, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest, NodeStatus, SESSION_COOKIE, SESSION_ROUTE,
-    SETUP_ROUTE, STATUS_ROUTE, SessionStatus, SetupRequest,
+    ApiError, EARNINGS_ROUTE, ESTIMATE_NOTE, EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE,
+    LoginRequest, NodeStatus, OperatorSettings, RETURNS_ROUTE, SESSION_COOKIE, SESSION_ROUTE,
+    SETTINGS_ROUTE, SETUP_ROUTE, STATUS_ROUTE, SessionStatus, SettingsUpdate, SetupRequest,
+    TokenEarnings,
 };
 use crate::dashboard_auth::{AuthError, DashboardAuth};
 use crate::dashboard_files;
+use crate::dashboard_hosts::AllowedHosts;
 use crate::dashboard_sessions::SESSION_SECONDS;
+use crate::offered_capacity::OfferedCapacity;
+use crate::own_earnings::{EarningsError, OwnEarnings};
+use crate::own_price::OwnPrice;
 use crate::piece_store::PieceStore;
+use crate::returns_estimate::microtokens_per_month;
 
 /// The most bytes a request to the API may carry. Its largest body is a
 /// password and a setup code, so a few kilobytes is generous.
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// How long the dashboard waits for the coordinator to answer.
+const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How the dashboard runs.
 #[derive(Clone, Debug)]
@@ -49,21 +68,37 @@ pub struct DashboardSettings {
     pub data_directory: PathBuf,
     /// The directory with the frontend's static build.
     pub files_directory: PathBuf,
-    /// The bytes the operator offers to store, shown with how many are used.
-    pub offered_bytes: Option<u64>,
+    /// The space the operator offers, which the dashboard shows and changes.
+    /// Registration with the coordinator shares it.
+    pub offered_capacity: Arc<OfferedCapacity>,
+    /// The coordinator the node is registered with, which tells the
+    /// dashboard what the node earned and what its price is. Without one the
+    /// dashboard shows neither.
+    pub coordinator: Option<String>,
+    /// Names besides `localhost` and IP addresses that the dashboard answers
+    /// to, such as `nas.local` for a node opened by a name on the home
+    /// network.
+    pub allowed_hosts: Vec<String>,
     /// How hard the password is stretched when it is set.
     pub password_kdf: KdfParams,
 }
 
 impl DashboardSettings {
     /// Settings for a dashboard that keeps its credentials in
-    /// `data_directory` and serves the files in `files_directory`, with the
-    /// same Argon2 cost as account passwords.
-    pub fn new(data_directory: PathBuf, files_directory: PathBuf) -> Self {
+    /// `data_directory`, serves the files in `files_directory`, offers
+    /// `offered_capacity` and has no coordinator, with the same Argon2 cost
+    /// as account passwords.
+    pub fn new(
+        data_directory: PathBuf,
+        files_directory: PathBuf,
+        offered_capacity: Arc<OfferedCapacity>,
+    ) -> Self {
         DashboardSettings {
             data_directory,
             files_directory,
-            offered_bytes: None,
+            offered_capacity,
+            coordinator: None,
+            allowed_hosts: Vec::new(),
             password_kdf: KdfParams::DEFAULT,
         }
     }
@@ -74,15 +109,22 @@ impl DashboardSettings {
 struct Dashboard {
     auth: Arc<DashboardAuth>,
     store: Arc<PieceStore>,
-    offered_bytes: Option<u64>,
+    offered_capacity: Arc<OfferedCapacity>,
+    allowed_hosts: Arc<AllowedHosts>,
+    /// The node's price at its coordinator, when it has one.
+    price: Option<Arc<OwnPrice>>,
+    /// The node's earnings at its coordinator, when it has one.
+    earnings: Option<Arc<OwnEarnings>>,
     started_at: Instant,
 }
 
 /// Serves the dashboard on `listener` until the task is dropped or the
 /// server fails. While the node has no password yet, prints the setup code.
+/// `key` is the node's, which signs its questions to the coordinator.
 pub(crate) async fn serve(
     listener: TcpListener,
     store: Arc<PieceStore>,
+    key: SigningKey,
     settings: DashboardSettings,
 ) -> io::Result<()> {
     let auth = DashboardAuth::open(&settings.data_directory, settings.password_kdf)
@@ -90,10 +132,29 @@ pub(crate) async fn serve(
     if let Some(setup_code) = auth.setup_code().await {
         println!("dashboard setup code: {setup_code}");
     }
+    let http = reqwest::Client::builder()
+        .timeout(COORDINATOR_TIMEOUT)
+        .build()
+        .map_err(io::Error::other)?;
+    let node_id = NodeId::of(&key.verifying_key().to_bytes());
+    let (price, earnings) = match settings.coordinator {
+        Some(coordinator) => (
+            Some(Arc::new(OwnPrice::new(
+                coordinator.clone(),
+                node_id,
+                http.clone(),
+            ))),
+            Some(Arc::new(OwnEarnings::new(coordinator, key, http))),
+        ),
+        None => (None, None),
+    };
     let dashboard = Dashboard {
         auth: Arc::new(auth),
         store,
-        offered_bytes: settings.offered_bytes,
+        offered_capacity: settings.offered_capacity,
+        allowed_hosts: Arc::new(AllowedHosts::new(&settings.allowed_hosts)),
+        price,
+        earnings,
         started_at: Instant::now(),
     };
     axum::serve(listener, router(dashboard, settings.files_directory)).await
@@ -106,13 +167,49 @@ fn router(dashboard: Dashboard, files_directory: PathBuf) -> Router {
         .route(LOGIN_ROUTE, post(post_login))
         .route(LOGOUT_ROUTE, post(post_logout))
         .route(STATUS_ROUTE, get(get_status))
+        .route(SETTINGS_ROUTE, get(get_settings).put(put_settings))
+        .route(EARNINGS_ROUTE, get(get_earnings))
+        .route(RETURNS_ROUTE, get(get_returns))
         // Paths under `/api/` that are not routes above are errors, not pages
         // of the frontend, which a fetch would otherwise take for JSON.
         .route("/api", any(api_not_found))
         .route("/api/{*path}", any(api_not_found))
         .fallback_service(dashboard_files::router(files_directory))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        // Outermost, so no request reaches anything under a name that is not
+        // the dashboard's, the frontend's files included.
+        .layer(middleware::from_fn_with_state(
+            dashboard.clone(),
+            require_known_host,
+        ))
         .with_state(dashboard)
+}
+
+/// Refuses requests whose `Host` is not one the dashboard answers to, which
+/// is how a web page on another site, reaching the dashboard through DNS
+/// rebinding, is told apart from the operator.
+async fn require_known_host(
+    State(dashboard): State<Dashboard>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // HTTP/2 has no `Host` header, only the authority in the request's URI.
+    let host = match request.headers().get(header::HOST) {
+        Some(host) => host.to_str().ok(),
+        None => request
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str()),
+    };
+    if host.is_some_and(|host| dashboard.allowed_hosts.allows(host)) {
+        return next.run(request).await;
+    }
+    ApiFailure::new(
+        StatusCode::FORBIDDEN,
+        "the dashboard does not answer to this name; open it by its IP address or localhost, \
+         or start the node with --dashboard-allow-host and the name",
+    )
+    .into_response()
 }
 
 /// A request that carries a valid session. Handlers that take it refuse
@@ -207,14 +304,101 @@ async fn get_status(
 ) -> Result<Json<NodeStatus>, ApiFailure> {
     let used_bytes = dashboard.store.stored_bytes().await?;
     let pieces_held = dashboard.store.piece_count().await?;
+    let offered_bytes = dashboard.offered_capacity.bytes();
     Ok(Json(NodeStatus {
-        offered_bytes: dashboard.offered_bytes,
+        offered_bytes,
         used_bytes,
-        free_bytes: dashboard
-            .offered_bytes
-            .map(|offered_bytes| offered_bytes.saturating_sub(used_bytes)),
+        free_bytes: offered_bytes.map(|offered_bytes| offered_bytes.saturating_sub(used_bytes)),
         pieces_held,
         uptime_seconds: dashboard.started_at.elapsed().as_secs(),
+    }))
+}
+
+/// `GET /api/settings`: what the operator can change, and what limits it.
+async fn get_settings(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+) -> Result<Json<OperatorSettings>, ApiFailure> {
+    let used_bytes = dashboard.store.stored_bytes().await?;
+    Ok(Json(OperatorSettings {
+        capacity_bytes: dashboard.offered_capacity.bytes(),
+        used_bytes,
+    }))
+}
+
+/// `PUT /api/settings`: offers the space the request names from now on. The
+/// node registers with the new space at once.
+async fn put_settings(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+    Json(update): Json<SettingsUpdate>,
+) -> Result<Json<OperatorSettings>, ApiFailure> {
+    let used_bytes = dashboard.store.stored_bytes().await?;
+    // Pieces that are stored hold users' data until their leases end, so
+    // offering less than they take would promise space the node has already
+    // given away. Pieces may arrive between this check and the change; the
+    // node enforces no limit on them either way.
+    if update.capacity_bytes < used_bytes {
+        return Err(ApiFailure::new(
+            StatusCode::CONFLICT,
+            &format!(
+                "the node's pieces already take {used_bytes} bytes, so it cannot offer less than that"
+            ),
+        ));
+    }
+    dashboard.offered_capacity.set(update.capacity_bytes)?;
+    Ok(Json(OperatorSettings {
+        capacity_bytes: Some(update.capacity_bytes),
+        used_bytes,
+    }))
+}
+
+/// `GET /api/earnings`: what the coordinator says the node earned.
+async fn get_earnings(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+) -> Result<Json<TokenEarnings>, ApiFailure> {
+    let Some(earnings) = &dashboard.earnings else {
+        return Err(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "the node has no coordinator, which is where its earnings are kept",
+        ));
+    };
+    let earnings = earnings.get().await?;
+    Ok(Json(TokenEarnings {
+        held_microtokens: earnings.held_microtokens,
+        released_microtokens: earnings.released_microtokens,
+        spendable_microtokens: earnings.credited_microtokens,
+        operator_email: earnings.operator_email,
+    }))
+}
+
+/// `GET /api/returns`: the node's price class and what its space would earn
+/// at the class's price.
+async fn get_returns(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+) -> Result<Json<EstimatedReturns>, ApiFailure> {
+    let used_bytes = dashboard.store.stored_bytes().await?;
+    let offered_bytes = dashboard.offered_capacity.bytes();
+    let class_price = match &dashboard.price {
+        Some(price) => price.class_price().await,
+        None => None,
+    };
+    let tokens_per_tb_month = class_price
+        .as_ref()
+        .map(|class_price| class_price.tokens_per_tb_month);
+    Ok(Json(EstimatedReturns {
+        class: class_price.map(|class_price| class_price.class),
+        tokens_per_tb_month,
+        offered_bytes,
+        used_bytes,
+        estimated_microtokens_per_month_if_full: tokens_per_tb_month
+            .zip(offered_bytes)
+            .map(|(price, bytes)| microtokens_per_month(price, bytes)),
+        estimated_microtokens_per_month_at_current_use: tokens_per_tb_month
+            .map(|price| microtokens_per_month(price, used_bytes)),
+        note: ESTIMATE_NOTE.to_string(),
     }))
 }
 
@@ -321,5 +505,18 @@ impl From<crate::piece_store::StoreError> for ApiFailure {
     fn from(error: crate::piece_store::StoreError) -> Self {
         eprintln!("dashboard status: {error}");
         ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "the node failed")
+    }
+}
+
+impl From<crate::offered_capacity::CapacityError> for ApiFailure {
+    fn from(error: crate::offered_capacity::CapacityError) -> Self {
+        eprintln!("dashboard settings: {error}");
+        ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "the node failed")
+    }
+}
+
+impl From<EarningsError> for ApiFailure {
+    fn from(error: EarningsError) -> Self {
+        ApiFailure::new(StatusCode::BAD_GATEWAY, &error.to_string())
     }
 }
