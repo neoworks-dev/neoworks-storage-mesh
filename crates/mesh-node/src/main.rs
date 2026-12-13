@@ -12,6 +12,16 @@
 //!     --operator alice --network AS3320 --region de --capacity-gb 500
 //! ```
 //!
+//! The operator's dashboard is served on a port of its own, which should
+//! be reachable from the operator's machine or network only. On first start
+//! the node prints a one-time setup code, which the first visit exchanges for
+//! a password:
+//!
+//! ```sh
+//! mesh-node --data ./data/node-1 --dashboard-listen 127.0.0.1:7002 \
+//!     --dashboard-files ./dashboard
+//! ```
+//!
 //! Pieces can live in an S3-compatible bucket instead of the data directory,
 //! which still holds the node's key and its leases:
 //!
@@ -26,7 +36,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Args, Parser};
-use mesh_node::{Bucket, BucketSettings, NodeData, NodeSettings, Registration};
+use mesh_node::{Bucket, BucketSettings, DashboardSettings, NodeData, NodeSettings, Registration};
 use tokio::net::TcpListener;
 
 /// How often the node registers again, so a coordinator that lost its
@@ -50,6 +60,15 @@ struct Arguments {
     /// coordinator.
     #[arg(long)]
     require_tokens: Option<String>,
+    /// Serve the node's dashboard on this address, such as `127.0.0.1:7002`.
+    /// Without it the node has no dashboard. The dashboard is for the
+    /// operator alone: listen on an address only your own machine or network
+    /// reaches, never on the public one.
+    #[arg(long)]
+    dashboard_listen: Option<SocketAddr>,
+    /// The directory with the dashboard's files.
+    #[arg(long, default_value = "dashboard")]
+    dashboard_files: PathBuf,
     #[command(flatten)]
     bucket: BucketArguments,
     #[command(flatten)]
@@ -161,7 +180,35 @@ async fn main() -> anyhow::Result<()> {
     println!("node {}", data.identity().node_id);
     println!("listening on http://{}", arguments.listen);
     let key = data.key.clone();
-    let server = mesh_node::serve(listener, data, settings);
+    let dashboard = match arguments.dashboard_listen {
+        Some(address) => {
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("listening for the dashboard on {address}"))?;
+            println!("dashboard on http://{address}");
+            let mut dashboard_settings =
+                DashboardSettings::new(arguments.data.clone(), arguments.dashboard_files);
+            dashboard_settings.offered_bytes = arguments
+                .registration
+                .capacity_gb
+                .map(|capacity_gb| capacity_gb * 1_000_000_000);
+            Some((listener, dashboard_settings))
+        }
+        None => None,
+    };
+    let server = async move {
+        let Some((dashboard_listener, dashboard_settings)) = dashboard else {
+            return mesh_node::serve(listener, data, settings).await;
+        };
+        mesh_node::serve_with_dashboard(
+            listener,
+            data,
+            settings,
+            dashboard_listener,
+            dashboard_settings,
+        )
+        .await
+    };
     let Some(registration) = arguments.registration.registration() else {
         server.await?;
         return Ok(());

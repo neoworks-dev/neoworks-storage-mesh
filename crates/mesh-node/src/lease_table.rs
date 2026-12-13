@@ -125,6 +125,13 @@ impl LeaseTable {
             })
     }
 
+    /// How many pieces have a lease. Pieces whose lease ended but which the
+    /// sweep has not deleted yet count, as in [`total_len`](Self::total_len).
+    pub fn count(&self) -> rusqlite::Result<u64> {
+        self.connection
+            .query_row("SELECT COUNT(*) FROM lease", [], |row| row.get(0))
+    }
+
     /// When the lease of `id` ends, or `None` when the piece has no lease.
     pub fn expires_at(&self, id: &PieceId) -> rusqlite::Result<Option<u64>> {
         self.connection
@@ -229,6 +236,18 @@ mod tests {
         assert_eq!(table.total_len().unwrap(), 1_010);
         table.remove(&large).unwrap();
         assert_eq!(table.total_len().unwrap(), 10);
+    }
+
+    #[test]
+    fn leases_are_counted() {
+        let (_directory, table) = table();
+        assert_eq!(table.count().unwrap(), 0);
+
+        table.extend(&PieceId::of(b"one"), 100).unwrap();
+        table.extend(&PieceId::of(b"two"), 100).unwrap();
+        table.extend(&PieceId::of(b"two"), 200).unwrap();
+
+        assert_eq!(table.count().unwrap(), 2);
     }
 
     #[test]

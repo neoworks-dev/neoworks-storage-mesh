@@ -8,7 +8,12 @@
 //! <data>/pointers.sqlite3         signed pointers and their leases
 //! <data>/tabs.sqlite3             paid tabs and what they hold
 //! <data>/mailboxes.sqlite3        mailbox messages and their leases
+//! <data>/dashboard_setup_code     the dashboard's one-time setup code, until used
+//! <data>/dashboard_password.json  the hash of the dashboard's password
 //! ```
+//!
+//! The two dashboard files are written only by a node that serves a
+//! dashboard, and are not opened with the rest.
 
 use std::path::Path;
 

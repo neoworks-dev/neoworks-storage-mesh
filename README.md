@@ -207,6 +207,24 @@ them, and start the coordinator with
 the last being where the coordinator is. Without them, every node counts as
 a network of its own.
 
+### A node's dashboard
+
+A node can serve a dashboard for its operator on a port of its own, apart
+from the one clients use, which faces the internet. Give the node an address
+only your own machine or network reaches:
+
+```sh
+target/release/mesh-node --data data/node-1 --dashboard-listen 127.0.0.1:7101 \
+  --dashboard-files dashboard
+```
+
+On first start the node prints a one-time setup code and keeps it in
+`dashboard_setup_code` in its data directory. The first visit to
+`http://127.0.0.1:7101` exchanges that code for a password, and the code
+stops working. Later visits sign in with the password. The files in
+`--dashboard-files` are the dashboard's pages; until they are there, the node
+shows a placeholder.
+
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE). Node locations come from IP

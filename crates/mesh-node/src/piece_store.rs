@@ -281,6 +281,13 @@ impl PieceStore {
         }
     }
 
+    /// How many pieces the store holds. Like [`stored_bytes`](Self::stored_bytes),
+    /// it counts pieces whose lease ended but which the sweep has not deleted
+    /// yet.
+    pub async fn piece_count(&self) -> Result<u64, StoreError> {
+        Ok(self.leases.lock().await.count()?)
+    }
+
     /// Whether the lease of `id` still runs at `now`.
     async fn is_held(&self, id: &PieceId, now: u64) -> Result<bool, StoreError> {
         let lease_end = self.leases.lock().await.expires_at(id)?;
@@ -412,6 +419,16 @@ mod tests {
 
         assert_eq!(store.get(&id, 999).await.unwrap(), Some(bytes));
         assert_eq!(store.get(&id, 1_000).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn counts_the_pieces_it_holds() {
+        let (_directory, store) = store().await;
+        for bytes in [b"first".as_slice(), b"second", b"first"] {
+            store.put(&PieceId::of(bytes), bytes, 1_000).await.unwrap();
+        }
+
+        assert_eq!(store.piece_count().await.unwrap(), 2);
     }
 
     #[tokio::test]

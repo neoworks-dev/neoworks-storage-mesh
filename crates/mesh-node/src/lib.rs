@@ -10,9 +10,20 @@
 //! changes, and tells a coordinator where it is with a record signed by that
 //! key ([`register`]). The `mesh-node` binary runs one; tests start nodes
 //! in-process through [`serve`].
+//!
+//! A node can also serve a dashboard for its operator on a second port
+//! ([`serve_with_dashboard`], [`dashboard_api`]), which is never the port
+//! clients use.
 
 mod bucket;
 mod clock;
+mod dashboard;
+pub mod dashboard_api;
+mod dashboard_auth;
+mod dashboard_credentials;
+mod dashboard_files;
+mod dashboard_sessions;
+mod dashboard_throttle;
 mod lease_table;
 mod mailbox_routes;
 mod mailbox_senders;
@@ -33,6 +44,7 @@ mod tab_routes;
 mod usage;
 
 pub use bucket::{Bucket, BucketError, BucketSettings};
+pub use dashboard::DashboardSettings;
 pub use mailbox_store::{Appended, MailboxStore};
 pub use node_data::{NodeData, OpenError};
 pub use node_key::NodeKeyError;
@@ -55,6 +67,35 @@ pub async fn serve(
     data: NodeData,
     settings: NodeSettings,
 ) -> std::io::Result<()> {
+    run(listener, data, settings, None).await
+}
+
+/// Serves `data` like [`serve`], and the node's dashboard on
+/// `dashboard_listener`, a port of its own. The dashboard is not served on
+/// `listener`, which faces the internet.
+pub async fn serve_with_dashboard(
+    listener: TcpListener,
+    data: NodeData,
+    settings: NodeSettings,
+    dashboard_listener: TcpListener,
+    dashboard: DashboardSettings,
+) -> std::io::Result<()> {
+    run(
+        listener,
+        data,
+        settings,
+        Some((dashboard_listener, dashboard)),
+    )
+    .await
+}
+
+/// Serves the node, with its dashboard when it has one.
+async fn run(
+    listener: TcpListener,
+    data: NodeData,
+    settings: NodeSettings,
+    dashboard: Option<(TcpListener, DashboardSettings)>,
+) -> std::io::Result<()> {
     let pieces = Arc::new(data.pieces);
     let pointers = Arc::new(data.pointers);
     let tabs = Arc::new(data.tabs);
@@ -72,15 +113,23 @@ pub async fn serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     );
+    let dashboard_server = async {
+        let Some((dashboard_listener, dashboard_settings)) = dashboard else {
+            return std::future::pending().await;
+        };
+        dashboard::serve(dashboard_listener, pieces.clone(), dashboard_settings).await
+    };
     let stores = sweep::Swept {
-        pieces,
+        pieces: pieces.clone(),
         pointers,
         tabs,
         mailboxes,
     };
-    // Both run on this task, so stopping the node stops its sweep too.
+    // All run on this task, so stopping the node stops its sweep and its
+    // dashboard too.
     tokio::select! {
         result = server => result,
+        result = dashboard_server => result,
         () = sweep::sweep_forever(stores, settings.sweep_interval) => Ok(()),
     }
 }

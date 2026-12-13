@@ -45,4 +45,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+# Serves the dashboard's files from a directory: content types, caching
+# headers and refusing paths that climb out of it.
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 x25519-dalek = "3"
