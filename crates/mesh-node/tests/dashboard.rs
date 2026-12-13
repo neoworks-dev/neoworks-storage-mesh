@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mesh_core::PieceId;
-use mesh_core::protocol::piece_path;
+use mesh_core::protocol::{ChallengeRequest, challenge_path, lease_path, piece_path};
 use mesh_core::sign_in::KdfParams;
 use mesh_node::dashboard_api::{
-    ApiError, EARNINGS_ROUTE, EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest,
-    NodeStatus, OperatorSettings, RETURNS_ROUTE, SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE,
-    STATUS_ROUTE, SessionStatus, SettingsUpdate, SetupRequest,
+    ACCOUNT_SYNC_ROUTE, ACTIVITY_ROUTE, AccountSync, ActivityCounts, ApiError, EARNINGS_ROUTE,
+    EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest, NodeActivity, NodeStatus,
+    OperatorSettings, RETURNS_ROUTE, SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE, STATUS_ROUTE,
+    SessionStatus, SettingsUpdate, SetupRequest,
 };
 use mesh_node::{DashboardSettings, NodeData, NodeSettings, OfferedCapacity};
 use reqwest::StatusCode;
@@ -693,6 +694,152 @@ async fn earnings_and_returns_need_a_session() {
     signed_in(data.path(), &node).await;
 
     for route in [EARNINGS_ROUTE, RETURNS_ROUTE] {
+        let refused = get_with(&format!("{}{route}", node.dashboard_url), None).await;
+
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{route}");
+    }
+}
+
+async fn activity_of(node: &RunningNode, cookie: &str) -> NodeActivity {
+    let url = format!("{}{ACTIVITY_ROUTE}", node.dashboard_url);
+    let body = get_with(&url, Some(cookie)).await.bytes().await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// What the node counted over the whole day the series shows.
+fn counted_in_the_series(activity: &NodeActivity) -> ActivityCounts {
+    let mut sum = ActivityCounts::default();
+    for hour in &activity.hours {
+        sum.pieces_stored += hour.counts.pieces_stored;
+        sum.renewals += hour.counts.renewals;
+        sum.audits_asked += hour.counts.audits_asked;
+        sum.audits_passed += hour.counts.audits_passed;
+    }
+    sum
+}
+
+#[tokio::test]
+async fn the_activity_moves_as_pieces_are_stored_renewed_and_audited() {
+    let (data, _files, node) = fresh_node().await;
+    let cookie = signed_in(data.path(), &node).await;
+    let before = activity_of(&node, &cookie).await;
+    assert_eq!(before.totals, ActivityCounts::default());
+    assert_eq!(before.hours.len(), 24);
+    let kept = vec![7u8; 300];
+    let kept_id = PieceId::of(&kept);
+    store_piece(&node, kept.clone()).await;
+    store_piece(&node, vec![8u8; 300]).await;
+    let client = reqwest::Client::new();
+
+    // One renewal of a piece the node holds, one of a piece it does not.
+    let renewed = client
+        .post(format!(
+            "{}{}?lease_seconds=7200",
+            node.piece_url,
+            lease_path(&kept_id)
+        ))
+        .send()
+        .await
+        .unwrap();
+    let not_held = client
+        .post(format!(
+            "{}{}?lease_seconds=7200",
+            node.piece_url,
+            lease_path(&PieceId::of(b"unknown"))
+        ))
+        .send()
+        .await
+        .unwrap();
+    // One challenge the node answers, one for a piece it does not hold.
+    let challenge = ChallengeRequest { segments: vec![0] };
+    let answered = post_json(
+        &format!("{}{}", node.piece_url, challenge_path(&kept_id)),
+        &challenge,
+    )
+    .await;
+    let unanswered = post_json(
+        &format!(
+            "{}{}",
+            node.piece_url,
+            challenge_path(&PieceId::of(b"unknown"))
+        ),
+        &challenge,
+    )
+    .await;
+
+    assert_eq!(renewed.status(), StatusCode::OK);
+    assert_eq!(not_held.status(), StatusCode::NOT_FOUND);
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(unanswered.status(), StatusCode::NOT_FOUND);
+    let after = activity_of(&node, &cookie).await;
+    let expected = ActivityCounts {
+        pieces_stored: 2,
+        renewals: 1,
+        audits_asked: 2,
+        audits_passed: 1,
+    };
+    assert_eq!(after.totals, expected);
+    // The same counts are in the hours of the series, however the test fell
+    // across an hour.
+    assert_eq!(counted_in_the_series(&after), expected);
+    assert_eq!(after.hours.len(), 24);
+    assert!(
+        after
+            .hours
+            .windows(2)
+            .all(|pair| pair[1].hour_start == pair[0].hour_start + 3600)
+    );
+    assert!(after.counting_since > 0);
+}
+
+#[tokio::test]
+async fn the_activity_survives_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let node = start_node(data.path(), files.path()).await;
+    store_piece(&node, vec![7u8; 300]).await;
+    node.stop();
+    // The first node's server task stopped; its data directory is reopened
+    // by a new one.
+    let restarted = start_node(data.path(), files.path()).await;
+    let cookie = signed_in(data.path(), &restarted).await;
+
+    let activity = activity_of(&restarted, &cookie).await;
+
+    assert_eq!(activity.totals.pieces_stored, 1);
+}
+
+#[tokio::test]
+async fn a_node_with_no_linked_account_says_so() {
+    let (data, _files, node) = fresh_node().await;
+    let cookie = signed_in(data.path(), &node).await;
+
+    let response = get_with(
+        &format!("{}{ACCOUNT_SYNC_ROUTE}", node.dashboard_url),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let sync: AccountSync = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        sync,
+        AccountSync {
+            linked: false,
+            email: None,
+            files: None,
+            read_at: None,
+            error: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_activity_and_account_sync_need_a_session() {
+    let (data, _files, node) = fresh_node().await;
+    signed_in(data.path(), &node).await;
+
+    for route in [ACTIVITY_ROUTE, ACCOUNT_SYNC_ROUTE] {
         let refused = get_with(&format!("{}{route}", node.dashboard_url), None).await;
 
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{route}");

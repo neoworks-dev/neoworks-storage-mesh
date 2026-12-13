@@ -257,6 +257,18 @@ account's key in `operator_account.key` in its data directory, readable only by
 the node's user, so treat that directory like the account itself. Last you
 choose the space to offer.
 
+Once the account is linked, the dashboard shows its sync status: how many files
+the account stores in the mesh, their size, the earliest date one needs
+renewing, how many are at risk (due within a week or overdue), and when the
+account's index last changed. The node reads the account's index in the
+background every 15 minutes, and a page load shows the last read. It only
+reads: it never saves to the index, renews files or spends tokens. The
+dashboard also shows what the node did lately: pieces stored, leases renewed
+and storage challenges answered, in all and for each hour of the last day.
+They are counted in `activity.sqlite3` in the data directory. A coordinator's
+repair stores a piece like any user does, so the node cannot tell repairs
+apart and counts them among the pieces stored.
+
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE). Node locations come from IP

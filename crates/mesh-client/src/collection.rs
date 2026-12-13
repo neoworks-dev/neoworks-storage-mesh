@@ -160,6 +160,14 @@ impl Collection {
         }
     }
 
+    /// When the commit at this device's head was made, in Unix seconds on the
+    /// clock of the device that made it. `None` for a collection with no
+    /// commits yet.
+    pub fn changed_at(&self) -> Option<u64> {
+        let head = self.head.as_ref()?;
+        self.graph.get(&head.id).map(|commit| commit.made_at)
+    }
+
     /// The manifests of every commit in the collection's history, which
     /// renewing has to keep alive with the data.
     pub fn commit_manifests(&self) -> Result<Vec<Manifest>, CollectionError> {

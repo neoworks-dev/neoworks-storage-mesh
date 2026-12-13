@@ -26,6 +26,26 @@ pub(crate) fn exists(data_directory: &Path) -> bool {
     key_path(data_directory).exists()
 }
 
+/// Why the key could not be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReadError {
+    #[error("the account key could not be read: {0}")]
+    Io(#[from] io::Error),
+    #[error("the account key file does not hold 64 hex digits")]
+    Damaged,
+}
+
+/// The operator's account, or `None` when the node holds no key.
+pub(crate) fn read(data_directory: &Path) -> Result<Option<Account>, ReadError> {
+    let text = match std::fs::read_to_string(key_path(data_directory)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let account = Account::from_hex(&text).map_err(|_| ReadError::Damaged)?;
+    Ok(Some(account))
+}
+
 /// Keeps `account`'s secret as the node's operator account key, replacing
 /// the key kept before.
 pub(crate) fn write(data_directory: &Path, account: &Account) -> io::Result<()> {
@@ -74,6 +94,27 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_node_without_a_key_has_no_account_and_a_damaged_key_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(read(directory.path()).unwrap().is_none());
+
+        std::fs::write(key_path(directory.path()), "not hex").unwrap();
+
+        assert!(matches!(read(directory.path()), Err(ReadError::Damaged)));
+    }
+
+    #[test]
+    fn a_kept_key_reads_back_as_the_same_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let account = Account::generate();
+        write(directory.path(), &account).unwrap();
+
+        let read_back = read(directory.path()).unwrap().unwrap();
+
+        assert_eq!(read_back.to_hex(), account.to_hex());
     }
 
     #[test]

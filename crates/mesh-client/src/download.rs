@@ -58,11 +58,19 @@ pub async fn download(
     manifest: &Manifest,
     mut writer: impl AsyncWrite + Unpin,
 ) -> Result<(), DownloadError> {
+    // The fetches are made into futures first, which run only once polled.
+    // Mapping a closure over the stream instead leaves the compiler unable
+    // to prove that a task which calls `download` is `Send` ("implementation
+    // of `Send` is not general enough"), and the node's dashboard spawns one.
+    let fetches: Vec<_> = manifest
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| fetch_chunk(client, list, index, chunk))
+        .collect();
     // `buffered` runs the fetches side by side but yields them in chunk
     // order, which is the order the file needs them in.
-    let mut chunks = stream::iter(manifest.chunks.iter().enumerate())
-        .map(|(index, chunk)| fetch_chunk(client, list, index, chunk))
-        .buffered(CHUNKS_IN_FLIGHT);
+    let mut chunks = stream::iter(fetches).buffered(CHUNKS_IN_FLIGHT);
     let mut written = 0;
     while let Some(plaintext) = chunks.next().await {
         let plaintext = plaintext?;

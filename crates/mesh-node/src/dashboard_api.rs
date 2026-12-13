@@ -26,6 +26,13 @@
 //!   reached or refuses.
 //! - `GET /api/returns` returns the [`EstimatedReturns`]: the node's price
 //!   class and what the space it offers would earn at that price.
+//! - `GET /api/activity` returns the [`NodeActivity`]: what the node stored,
+//!   renewed and answered, in all and for each hour of the last day.
+//! - `GET /api/account-sync` returns the [`AccountSync`]: what the operator's
+//!   own NeoWorks account keeps in the mesh, read from the account's index
+//!   in the background. `linked: false` until the operator signed in to the
+//!   account during onboarding. The node only reads: it never saves to the
+//!   index, renews, or spends the account's tokens.
 //!
 //! Setting a node up goes in steps, which a page can drive one after the
 //! other. Every one of these answers an [`OnboardingStatus`] unless it says
@@ -91,6 +98,10 @@ pub const SETTINGS_ROUTE: &str = "/api/settings";
 pub const EARNINGS_ROUTE: &str = "/api/earnings";
 /// The route with what the node would earn.
 pub const RETURNS_ROUTE: &str = "/api/returns";
+/// The route with what the node has done lately.
+pub const ACTIVITY_ROUTE: &str = "/api/activity";
+/// The route with the sync status of the operator's own account.
+pub const ACCOUNT_SYNC_ROUTE: &str = "/api/account-sync";
 /// The route with which onboarding steps are done.
 pub const ONBOARDING_ROUTE: &str = "/api/onboarding";
 /// The route that measures the node's speed.
@@ -234,6 +245,101 @@ pub const ESTIMATE_NOTE: &str = "Estimates, not promises. They multiply today's 
      offered, or by the space in use now. Prices move once a day with how full the class is, \
      the node earns only while it stays up and passes audits, and users pay for storage \
      over the month, so what arrives in a month differs.";
+
+/// How many of each thing the node counts.
+///
+/// The node cannot tell a piece stored by a user from one stored by a
+/// coordinator's repair, since both are plain stores, so repairs are inside
+/// `pieces_stored` and not counted apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCounts {
+    /// Pieces the node did not hold and now does. Storing a piece it already
+    /// holds only extends its lease and is not counted.
+    pub pieces_stored: u64,
+    /// Leases of pieces the node holds that were extended by a renewal.
+    pub renewals: u64,
+    /// Storage challenges the node received for a piece, whether it held the
+    /// piece or not. A client or a coordinator sends one to check that the
+    /// node still has the piece's bytes.
+    pub audits_asked: u64,
+    /// Storage challenges the node answered with proofs. The node cannot see
+    /// whether the asker accepted them, but proofs come from the piece's own
+    /// bytes, so a piece that is damaged or gone fails here or at the asker.
+    /// `audits_asked - audits_passed` challenges found the piece missing.
+    pub audits_passed: u64,
+}
+
+/// What the node counted in one hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityHour {
+    /// The start of the hour, in Unix seconds. Hours start on the full hour
+    /// of UTC.
+    pub hour_start: u64,
+    #[serde(flatten)]
+    pub counts: ActivityCounts,
+}
+
+/// What the node has done, for the dashboard's chart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeActivity {
+    /// When the node started counting, in Unix seconds. The totals cover the
+    /// time since.
+    pub counting_since: u64,
+    /// Everything counted since `counting_since`.
+    pub totals: ActivityCounts,
+    /// The last 24 hours, the oldest first and the current one last, which
+    /// is not over yet. Hours with nothing counted are there with zeros.
+    pub hours: Vec<ActivityHour>,
+}
+
+/// What a file's renewal date has to be within, from now, for the file to
+/// count as at risk: 7 days.
+pub const RENEWAL_WARNING_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// What the operator's account keeps in the mesh, read from its index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountFiles {
+    /// How many files the index lists.
+    pub file_count: u64,
+    /// The bytes of all those files together, as the files were before they
+    /// were sealed and cut into pieces.
+    pub total_bytes: u64,
+    /// The earliest date by which one of the files needs renewing, in Unix
+    /// seconds, or `None` without files. It is by the clock of the device
+    /// that stored or renewed the file.
+    pub earliest_renew_by: Option<u64>,
+    /// How many files are at risk: their renewal date has passed or is within
+    /// `risk_window_seconds` from now. A file nobody renews is deleted by the
+    /// nodes once its leases end. Counted when the page asks, not when the
+    /// index was read.
+    pub files_at_risk: u64,
+    /// The window `files_at_risk` counts in: [`RENEWAL_WARNING_SECONDS`].
+    pub risk_window_seconds: u64,
+    /// When the index last changed, in Unix seconds on the clock of the
+    /// device that changed it: when a device saved or removed a file, or
+    /// renewed. `None` for an account that never saved anything.
+    pub index_changed_at: Option<u64>,
+}
+
+/// The sync status of the operator's own account. The dashboard shows status
+/// only and syncs nothing: the node reads the account's index every so often
+/// and keeps the newest answer, so a page load asks the mesh for nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSync {
+    /// Whether the operator signed in to their account during onboarding. The
+    /// other fields are empty until then.
+    pub linked: bool,
+    /// The email of the account the node is linked to, if the node knows it.
+    pub email: Option<String>,
+    /// What the newest successful read found, or `None` until the first read
+    /// succeeded.
+    pub files: Option<AccountFiles>,
+    /// When `files` was read, in Unix seconds.
+    pub read_at: Option<u64>,
+    /// Why the newest read failed, in words. Cleared by the next read that
+    /// succeeds; `files` is the one before it meanwhile.
+    pub error: Option<String>,
+}
 
 /// A step of setting the node up. The estimate between the speed test and
 /// the account is read only, so it has no step of its own: a page shows it

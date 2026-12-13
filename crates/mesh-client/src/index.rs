@@ -506,6 +506,36 @@ impl Index {
         self.save(session, changes).await
     }
 
+    /// Brings this copy up to date with the account's pointer, like
+    /// [`pull`](Self::pull), but only reads. It never merges, saves, writes
+    /// the pointer, registers anything with a coordinator or tells other
+    /// devices, so it is for a reader that holds the account's secret and
+    /// must not change what the account keeps, such as a node's dashboard.
+    ///
+    /// The copy only moves to the head the pointer names, so it should not
+    /// also be written to through [`save`](Self::save): a copy with commits
+    /// of its own would lose them.
+    pub async fn follow(
+        &mut self,
+        client: &NodeClient,
+        list: &NodeList,
+        account: &Account,
+    ) -> Result<(), IndexError> {
+        let keys = CollectionKeys {
+            head_key: account.pointer_key(),
+            read_key: account.message_key(),
+        };
+        self.collection.follow(client, list, &keys.access()).await?;
+        Ok(())
+    }
+
+    /// When the newest commit of the index was made, in Unix seconds on the
+    /// clock of the device that made it. Saving a file, removing one and
+    /// renewing all make a commit. `None` for an index with no commits.
+    pub fn changed_at(&self) -> Option<u64> {
+        self.collection.changed_at()
+    }
+
     /// Commits `changes` on top of this device's head, moves the account's
     /// pointer to it, and tells the account's other devices.
     pub async fn save(

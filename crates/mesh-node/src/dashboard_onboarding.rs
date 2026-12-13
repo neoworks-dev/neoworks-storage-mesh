@@ -336,6 +336,9 @@ async fn post_account(
         .operator_email
         .set(&email)
         .map_err(storage_failure)?;
+    // The sync status shows the new account without waiting for the next
+    // read.
+    dashboard.account_sync.read_soon();
     Ok(Json(onboarding.status(dashboard.offered_capacity.bytes())))
 }
 

@@ -5,6 +5,7 @@
 //! <data>/pieces/<64 hex digits>   one file per piece, unless they are kept
 //!                                 in a bucket
 //! <data>/leases.sqlite3           when each piece's lease ends
+//! <data>/activity.sqlite3         what the node stored, renewed and answered
 //! <data>/pointers.sqlite3         signed pointers and their leases
 //! <data>/tabs.sqlite3             paid tabs and what they hold
 //! <data>/mailboxes.sqlite3        mailbox messages and their leases

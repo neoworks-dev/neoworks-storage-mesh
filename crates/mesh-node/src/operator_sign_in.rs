@@ -61,7 +61,7 @@ pub(crate) async fn sign_in(
 
 /// The nodes `coordinator` lists, checked against the key that signed the
 /// list.
-async fn node_list_of(
+pub(crate) async fn node_list_of(
     http: &reqwest::Client,
     coordinator: &str,
 ) -> Result<NodeList, OperatorSignInError> {

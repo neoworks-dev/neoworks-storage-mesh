@@ -101,6 +101,52 @@ async fn a_new_device_finds_every_file_from_the_account_alone() {
 }
 
 #[tokio::test]
+async fn following_reads_the_index_and_writes_nothing() {
+    let nodes = start(12).await;
+    let list = node_list(&nodes);
+    let client = NodeClient::new().unwrap();
+    let account = Account::generate();
+    let laptop = session(&client, &list, &account, "laptop");
+    let mut laptop_index = Index::default();
+    store(
+        &mut laptop_index,
+        &laptop,
+        "photo.jpg",
+        &random_file(50_000, 1),
+    )
+    .await;
+    let pieces_held =
+        || -> Vec<usize> { nodes.iter().map(|node| node.piece_files().len()).collect() };
+    let mut reader = Index::default();
+    assert_eq!(reader.changed_at(), None);
+
+    reader.follow(&client, &list, &account).await.unwrap();
+    assert_eq!(names(&reader), ["photo.jpg"]);
+    let changed_at = reader.changed_at().unwrap();
+    assert!(changed_at <= unix_now());
+
+    // Reading again moves to whatever the laptop saved in the meantime.
+    store(
+        &mut laptop_index,
+        &laptop,
+        "notes.txt",
+        b"remember the milk",
+    )
+    .await;
+    laptop_index
+        .remove_file(&laptop, "photo.jpg")
+        .await
+        .unwrap();
+    let held_after_laptop = pieces_held();
+    reader.follow(&client, &list, &account).await.unwrap();
+
+    assert_eq!(names(&reader), ["notes.txt"]);
+    assert!(reader.changed_at().unwrap() >= changed_at);
+    // Reading stored nothing on any node: only the laptop's saves did.
+    assert_eq!(pieces_held(), held_after_laptop);
+}
+
+#[tokio::test]
 async fn two_devices_saving_at_once_both_keep_their_files() {
     let nodes = start(12).await;
     let list = node_list(&nodes);

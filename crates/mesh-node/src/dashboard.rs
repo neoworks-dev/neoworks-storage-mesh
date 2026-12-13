@@ -19,6 +19,12 @@
 //! so the dashboard asks it ([`own_earnings`](crate::own_earnings),
 //! [`own_price`](crate::own_price)) and keeps its answers for a while.
 //!
+//! What the node did lately comes from the counts its piece store keeps
+//! ([`activity_log`](crate::activity_log)), and the sync status of the
+//! operator's own account from a background read of the account's index
+//! ([`account_sync`](crate::account_sync)), so a page load asks the mesh for
+//! nothing.
+//!
 //! Setting a node up, from its speed test to the operator's account and the
 //! space it offers, is [`dashboard_onboarding`](crate::dashboard_onboarding).
 
@@ -39,12 +45,13 @@ use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::SigningKey;
 use tokio::net::TcpListener;
 
+use crate::account_sync::{DEFAULT_READ_INTERVAL, OperatorAccountSync};
 use crate::clock::unix_now;
 use crate::dashboard_api::{
-    ApiError, EARNINGS_ROUTE, ESTIMATE_NOTE, EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE,
-    LoginRequest, NodeStatus, OperatorSettings, RETURNS_ROUTE, SESSION_COOKIE, SESSION_ROUTE,
-    SETTINGS_ROUTE, SETUP_ROUTE, STATUS_ROUTE, SessionStatus, SettingsUpdate, SetupRequest,
-    TokenEarnings,
+    ACCOUNT_SYNC_ROUTE, ACTIVITY_ROUTE, AccountSync, ApiError, EARNINGS_ROUTE, ESTIMATE_NOTE,
+    EstimatedReturns, LOGIN_ROUTE, LOGOUT_ROUTE, LoginRequest, NodeActivity, NodeStatus,
+    OperatorSettings, RETURNS_ROUTE, SESSION_COOKIE, SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE,
+    STATUS_ROUTE, SessionStatus, SettingsUpdate, SetupRequest, TokenEarnings,
 };
 use crate::dashboard_auth::{AuthError, DashboardAuth};
 use crate::dashboard_files;
@@ -93,6 +100,9 @@ pub struct DashboardSettings {
     pub operator_email: Option<Arc<OperatorEmail>>,
     /// What onboarding asks of the node, and how.
     pub onboarding: OnboardingSettings,
+    /// How often the node reads the operator's account from the mesh, to show
+    /// its sync status.
+    pub account_read_interval: Duration,
 }
 
 impl DashboardSettings {
@@ -114,6 +124,7 @@ impl DashboardSettings {
             password_kdf: KdfParams::DEFAULT,
             operator_email: None,
             onboarding: OnboardingSettings::default(),
+            account_read_interval: DEFAULT_READ_INTERVAL,
         }
     }
 }
@@ -131,6 +142,8 @@ pub(crate) struct Dashboard {
     earnings: Option<Arc<OwnEarnings>>,
     /// How far the operator got with setting the node up.
     pub(crate) onboarding: Arc<Onboarding>,
+    /// What the node last read of the operator's own account.
+    pub(crate) account_sync: Arc<OperatorAccountSync>,
     started_at: Instant,
 }
 
@@ -157,6 +170,13 @@ pub(crate) async fn serve(
         Some(operator_email) => operator_email,
         None => Arc::new(OperatorEmail::open(&settings.data_directory, None)?),
     };
+    let account_sync = Arc::new(OperatorAccountSync::new(
+        settings.data_directory.clone(),
+        settings.coordinator.clone(),
+        operator_email.clone(),
+        http.clone(),
+        settings.account_read_interval,
+    ));
     let (price, earnings, coordinator_link) = match settings.coordinator {
         Some(coordinator) => {
             let price = Arc::new(OwnPrice::new(coordinator.clone(), node_id, http.clone()));
@@ -189,9 +209,14 @@ pub(crate) async fn serve(
         price,
         earnings,
         onboarding: Arc::new(onboarding),
+        account_sync: account_sync.clone(),
         started_at: Instant::now(),
     };
-    axum::serve(listener, router(dashboard, settings.files_directory)).await
+    // Both run on this task, so stopping the dashboard stops the reads too.
+    tokio::select! {
+        result = axum::serve(listener, router(dashboard, settings.files_directory)) => result,
+        () = account_sync.read_forever() => Ok(()),
+    }
 }
 
 fn router(dashboard: Dashboard, files_directory: PathBuf) -> Router {
@@ -204,6 +229,8 @@ fn router(dashboard: Dashboard, files_directory: PathBuf) -> Router {
         .route(SETTINGS_ROUTE, get(get_settings).put(put_settings))
         .route(EARNINGS_ROUTE, get(get_earnings))
         .route(RETURNS_ROUTE, get(get_returns))
+        .route(ACTIVITY_ROUTE, get(get_activity))
+        .route(ACCOUNT_SYNC_ROUTE, get(get_account_sync))
         .merge(dashboard_onboarding::routes())
         // Paths under `/api/` that are not routes above are errors, not pages
         // of the frontend, which a fetch would otherwise take for JSON.
@@ -445,6 +472,23 @@ async fn get_returns(
             .map(|price| microtokens_per_month(price, used_bytes)),
         note: ESTIMATE_NOTE.to_string(),
     }))
+}
+
+/// `GET /api/activity`: what the node stored, renewed and answered.
+async fn get_activity(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+) -> Result<Json<NodeActivity>, ApiFailure> {
+    Ok(Json(dashboard.store.activity(unix_now()).await?))
+}
+
+/// `GET /api/account-sync`: what the node last read of the operator's own
+/// account. It answers from what is kept and asks the mesh for nothing.
+async fn get_account_sync(
+    _signed_in: SignedIn,
+    State(dashboard): State<Dashboard>,
+) -> Json<AccountSync> {
+    Json(dashboard.account_sync.status(unix_now()))
 }
 
 async fn api_not_found() -> ApiFailure {

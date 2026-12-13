@@ -15,6 +15,8 @@
 //! ([`serve_with_dashboard`], [`dashboard_api`]), which is never the port
 //! clients use.
 
+mod account_sync;
+mod activity_log;
 mod bucket;
 mod clock;
 mod dashboard;

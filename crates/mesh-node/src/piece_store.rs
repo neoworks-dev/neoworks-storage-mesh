@@ -24,13 +24,18 @@ use mesh_core::PieceId;
 use mesh_core::merkle::{self, GROUP_SEGMENTS, MerkleHash, SEGMENT_BYTES, SegmentProof};
 use tokio::sync::Mutex;
 
+use crate::activity_log::{ActivityKind, ActivityLog};
 use crate::bucket::{Bucket, BucketError};
+use crate::clock::unix_now;
+use crate::dashboard_api::NodeActivity;
 use crate::lease_table::LeaseTable;
 use crate::piece_directory::PieceDirectory;
 
 /// Pieces and their leases.
 pub struct PieceStore {
     bytes: PieceBytes,
+    /// What the store has stored, renewed and answered, for the dashboard.
+    activity: ActivityLog,
     /// One lock orders every change to a piece's bytes and lease. Without it,
     /// a sweep could delete the bytes of a piece that an upload renewed a
     /// moment before, losing a piece whose lease the node had just confirmed.
@@ -101,8 +106,10 @@ impl PieceStore {
 
     fn with_bytes(directory: &Path, bytes: PieceBytes) -> Result<Self, StoreError> {
         let leases = LeaseTable::open(&directory.join("leases.sqlite3"))?;
+        let activity = ActivityLog::open(directory, unix_now())?;
         Ok(PieceStore {
             bytes,
+            activity,
             leases: Mutex::new(leases),
         })
     }
@@ -147,6 +154,9 @@ impl PieceStore {
         // written, since it holds the lock throughout.
         if !self.contains(id).await? {
             self.write(id, bytes).await?;
+            self.activity
+                .record(ActivityKind::PieceStored, unix_now())
+                .await;
         }
         Ok(lease_end)
     }
@@ -159,16 +169,22 @@ impl PieceStore {
         expires_at: u64,
         now: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let leases = self.leases.lock().await;
-        // A renewal confirms the node can return the piece until the new end,
-        // so it needs a lease that still runs and the bytes themselves. A
-        // lease that has ended is not revived, since its bytes may be gone
-        // already.
-        let is_held = leases.expires_at(id)?.is_some_and(|end| end > now);
-        if !is_held || !self.renewable(id).await? {
-            return Ok(None);
-        }
-        Ok(Some(leases.extend(id, expires_at)?))
+        let lease_end = {
+            let leases = self.leases.lock().await;
+            // A renewal confirms the node can return the piece until the new
+            // end, so it needs a lease that still runs and the bytes
+            // themselves. A lease that has ended is not revived, since its
+            // bytes may be gone already.
+            let is_held = leases.expires_at(id)?.is_some_and(|end| end > now);
+            if !is_held || !self.renewable(id).await? {
+                return Ok(None);
+            }
+            leases.extend(id, expires_at)?
+        };
+        self.activity
+            .record(ActivityKind::Renewal, unix_now())
+            .await;
+        Ok(Some(lease_end))
     }
 
     /// The bytes of the piece `id`, or `None` when the node does not hold it
@@ -192,6 +208,36 @@ impl PieceStore {
     /// piece was stored, so a challenge costs a few ranged reads rather than
     /// a download of up to 9 MiB.
     pub async fn prove(
+        &self,
+        id: &PieceId,
+        indices: &[u32],
+        now: u64,
+    ) -> Result<ChallengeAnswer, StoreError> {
+        let answer = self.answer(id, indices, now).await?;
+        // A challenge for a segment the piece does not have is a malformed
+        // request, not a check that the node holds the piece.
+        match &answer {
+            ChallengeAnswer::Proofs(_) => {
+                self.activity
+                    .record(ActivityKind::AuditAsked, unix_now())
+                    .await;
+                self.activity
+                    .record(ActivityKind::AuditPassed, unix_now())
+                    .await;
+            }
+            ChallengeAnswer::NotHeld => {
+                self.activity
+                    .record(ActivityKind::AuditAsked, unix_now())
+                    .await;
+            }
+            ChallengeAnswer::NoSegment { .. } => {}
+        }
+        Ok(answer)
+    }
+
+    /// What the node answers to a challenge for `indices` of the piece `id`
+    /// at `now`; [`prove`](Self::prove) without the counting.
+    async fn answer(
         &self,
         id: &PieceId,
         indices: &[u32],
@@ -286,6 +332,12 @@ impl PieceStore {
     /// yet.
     pub async fn piece_count(&self) -> Result<u64, StoreError> {
         Ok(self.leases.lock().await.count()?)
+    }
+
+    /// What the store has stored, renewed and answered, in all and in each
+    /// of the last 24 hours as of `now`.
+    pub(crate) async fn activity(&self, now: u64) -> Result<NodeActivity, StoreError> {
+        Ok(self.activity.report(now).await?)
     }
 
     /// Whether the lease of `id` still runs at `now`.
@@ -419,6 +471,92 @@ mod tests {
 
         assert_eq!(store.get(&id, 999).await.unwrap(), Some(bytes));
         assert_eq!(store.get(&id, 1_000).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn only_pieces_the_node_did_not_hold_count_as_stored() {
+        let (_directory, store) = store().await;
+        let first = b"first".to_vec();
+        let second = b"second".to_vec();
+
+        store
+            .put(&PieceId::of(&first), &first, 1_000)
+            .await
+            .unwrap();
+        // Storing it again only extends the lease.
+        store
+            .put(&PieceId::of(&first), &first, 2_000)
+            .await
+            .unwrap();
+        store
+            .put(&PieceId::of(&second), &second, 1_000)
+            .await
+            .unwrap();
+        let refused = store.put(&PieceId::of(&first), &second, 1_000).await;
+
+        assert!(refused.is_err());
+        let activity = store.activity(unix_now()).await.unwrap();
+        assert_eq!(activity.totals.pieces_stored, 2);
+        assert_eq!(activity.hours.last().unwrap().counts.pieces_stored, 2);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_counts_only_when_the_node_held_the_piece() {
+        let (_directory, store) = store().await;
+        let bytes = b"piece".to_vec();
+        let id = PieceId::of(&bytes);
+        store.put(&id, &bytes, 1_000).await.unwrap();
+
+        store.renew(&id, 2_000, 500).await.unwrap();
+        // The lease ended at 1_000, so it is not revived.
+        store.renew(&id, 5_000, 2_000).await.unwrap();
+        store
+            .renew(&PieceId::of(b"unknown"), 5_000, 0)
+            .await
+            .unwrap();
+
+        let activity = store.activity(unix_now()).await.unwrap();
+        assert_eq!(activity.totals.renewals, 1);
+    }
+
+    #[tokio::test]
+    async fn challenges_count_as_asked_and_answered_ones_as_passed() {
+        let (_directory, store) = store().await;
+        let bytes = vec![5u8; 10_000];
+        let id = PieceId::of(&bytes);
+        store.put(&id, &bytes, 1_000).await.unwrap();
+
+        let answered = store.prove(&id, &[0], 500).await.unwrap();
+        let not_held = store
+            .prove(&PieceId::of(b"unknown"), &[0], 500)
+            .await
+            .unwrap();
+        // Past the end of the piece, which asks for no proof of anything
+        // the node holds.
+        let malformed = store.prove(&id, &[9_999], 500).await.unwrap();
+
+        assert!(matches!(answered, ChallengeAnswer::Proofs(_)));
+        assert_eq!(not_held, ChallengeAnswer::NotHeld);
+        assert!(matches!(malformed, ChallengeAnswer::NoSegment { .. }));
+        let activity = store.activity(unix_now()).await.unwrap();
+        assert_eq!(activity.totals.audits_asked, 2);
+        assert_eq!(activity.totals.audits_passed, 1);
+    }
+
+    #[tokio::test]
+    async fn the_counts_survive_reopening_the_store() {
+        let (directory, store) = store().await;
+        let bytes = b"piece".to_vec();
+        store
+            .put(&PieceId::of(&bytes), &bytes, 1_000)
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = PieceStore::open(directory.path()).await.unwrap();
+
+        let activity = store.activity(unix_now()).await.unwrap();
+        assert_eq!(activity.totals.pieces_stored, 1);
     }
 
     #[tokio::test]
