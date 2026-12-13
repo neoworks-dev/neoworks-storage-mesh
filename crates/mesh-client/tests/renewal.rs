@@ -59,7 +59,11 @@ async fn renewed_files_and_the_index_outlive_their_first_lease() {
     let list = node_list(&nodes);
     let client = NodeClient::new().unwrap();
     let account = Account::generate();
-    let short = session(&client, &list, &account, Duration::from_secs(2));
+    // Storing both files has to finish within the first lease, which takes
+    // several seconds in a debug build on a busy machine; with 2 seconds the
+    // pieces sometimes expired before the renewal ran.
+    let first_lease = Duration::from_secs(10);
+    let short = session(&client, &list, &account, first_lease);
     let mut index = Index::default();
     let photo = random_file(50_000, 4);
     store(&mut index, &short, "photo.jpg", &photo).await;
@@ -68,7 +72,7 @@ async fn renewed_files_and_the_index_outlive_their_first_lease() {
     let long = session(&client, &list, &account, Duration::from_secs(24 * 60 * 60));
     let renewal = index.renew(&long).await.unwrap();
     // Past the first lease: without the renewal every piece would be gone.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(first_lease + Duration::from_secs(1)).await;
 
     assert_eq!(renewal.pieces_not_renewed, 0);
     assert!(renewal.at_risk.is_empty());
