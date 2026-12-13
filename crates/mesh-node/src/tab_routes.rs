@@ -25,7 +25,7 @@ use mesh_core::tokens::{
 };
 
 use crate::clock::unix_now;
-use crate::routes::{Node, internal_error};
+use crate::routes::{Node, internal_batch_error, internal_error};
 use crate::tab_book::ChargeRefused;
 
 /// The tab routes.
@@ -128,8 +128,19 @@ async fn move_into_tab(
         return (StatusCode::BAD_REQUEST, reason).into_response();
     }
     let now = unix_now();
+    // The bytes are confirmed before anything is charged: a piece the node
+    // lost must cost the tab nothing, and a bucket's recorded length below
+    // would not notice the loss.
+    let confirmed = match node.store.held_with_bytes(&request.pieces, now).await {
+        Ok(confirmed) => confirmed,
+        Err(error) => return internal_batch_error(error),
+    };
     let mut lease_ends = Vec::with_capacity(request.pieces.len());
     for id in &request.pieces {
+        if !confirmed.contains(id) {
+            lease_ends.push(None);
+            continue;
+        }
         let len = match node.store.len_of(id, now).await {
             Ok(Some(len)) => len,
             Ok(None) => {
@@ -142,7 +153,7 @@ async fn move_into_tab(
             Ok(expires_at) => expires_at,
             Err(refusal) => return refusal.into_response(),
         };
-        match node.store.renew(id, expires_at, now).await {
+        match node.store.extend_held(id, expires_at, now).await {
             Ok(lease_end) => lease_ends.push(lease_end),
             Err(error) => return internal_error(id, error),
         }

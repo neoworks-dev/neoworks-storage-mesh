@@ -226,15 +226,14 @@ async fn renew_leases(
         Ok(expires_at) => expires_at,
         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
     };
-    let now = unix_now();
-    let mut lease_ends = Vec::with_capacity(request.pieces.len());
-    for id in &request.pieces {
-        match node.store.renew(id, expires_at, now).await {
-            Ok(lease_end) => lease_ends.push(lease_end),
-            Err(error) => return internal_error(id, error),
-        }
+    match node
+        .store
+        .renew_many(&request.pieces, expires_at, unix_now())
+        .await
+    {
+        Ok(lease_ends) => Json(BatchRenewResponse { lease_ends }).into_response(),
+        Err(error) => internal_batch_error(error),
     }
-    Json(BatchRenewResponse { lease_ends }).into_response()
 }
 
 /// `GET /pieces/{id}`: the bytes of the piece `id`, or `404 Not Found`.
@@ -343,5 +342,12 @@ fn lease_end(node: &Node, query: &LeaseQuery) -> Result<u64, String> {
 /// since the client can do nothing with the node's internals.
 pub(crate) fn internal_error(id: &PieceId, error: StoreError) -> Response {
     eprintln!("piece {id}: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// Like [`internal_error`] for a failure while looking at a whole batch of
+/// pieces, which does not say which of them it was.
+pub(crate) fn internal_batch_error(error: StoreError) -> Response {
+    eprintln!("batch of pieces: {error}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }

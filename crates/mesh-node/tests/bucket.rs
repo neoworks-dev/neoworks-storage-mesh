@@ -4,12 +4,27 @@
 mod fake_bucket;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::Router;
+use axum::routing::get;
 use fake_bucket::FakeStore;
 use mesh_core::PieceId;
 use mesh_core::merkle::{self, GROUP_SEGMENTS, SEGMENT_BYTES};
-use mesh_core::protocol::{ChallengeRequest, ChallengeResponse, NodeUsage, USAGE_ROUTE};
-use mesh_node::{Bucket, ChallengeAnswer, NodeData, NodeSettings, PieceStore};
+use mesh_core::node_list::{ListedNode, NodeRecord, NodeSnapshot};
+use mesh_core::pointer::SigningKey;
+use mesh_core::prices::{NodeClass, PRICES_ROUTE, PriceTable};
+use mesh_core::protocol::{
+    BATCH_LEASE_ROUTE, BatchRenewRequest, BatchRenewResponse, ChallengeRequest, ChallengeResponse,
+    NODE_LIST_ROUTE, NodeUsage, USAGE_ROUTE,
+};
+use mesh_core::signed::Signed;
+use mesh_core::tabs::storage_cost;
+use mesh_core::tokens::MONTH_SECONDS;
+use mesh_node::{
+    Bucket, ChallengeAnswer, MAX_CONCURRENT_PIECE_CHECKS, NodeData, NodeSettings, PieceStore,
+    TabBook,
+};
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -272,4 +287,234 @@ async fn a_new_node_process_takes_the_bucket_over() {
     let fetched = reqwest::get(format!("{second}/pieces/{id}")).await.unwrap();
     assert_eq!(fetched.status(), StatusCode::OK);
     assert_eq!(fetched.bytes().await.unwrap().to_vec(), bytes);
+}
+
+/// Stores `count` small pieces in `pieces` until `expires_at` and returns
+/// their ids.
+async fn store_pieces(pieces: &PieceStore, count: u8, expires_at: u64) -> Vec<PieceId> {
+    let mut ids = Vec::new();
+    for seed in 0..count {
+        let bytes = piece_bytes(100, seed);
+        let id = PieceId::of(&bytes);
+        pieces.put(&id, &bytes, expires_at).await.unwrap();
+        ids.push(id);
+    }
+    ids
+}
+
+/// Deletes the object of `id` from the bucket `node-1` of `store`, as when
+/// the bucket loses it.
+fn lose_object(store: &FakeStore, id: &PieceId) {
+    let key = ("node-1".to_string(), id.to_string());
+    store.contents.lock().unwrap().objects.remove(&key);
+}
+
+#[tokio::test]
+async fn a_renewal_fails_for_a_piece_the_bucket_lost() {
+    let store = FakeStore::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let pieces = bucket_store(&store, &directory).await;
+    let ids = store_pieces(&pieces, 3, 1_000).await;
+    lose_object(&store, &ids[1]);
+
+    assert_eq!(pieces.renew(&ids[1], 5_000, 0).await.unwrap(), None);
+    assert_eq!(pieces.renew(&ids[0], 5_000, 0).await.unwrap(), Some(5_000));
+    let unknown = PieceId::of(b"never stored");
+    let batch = [ids[0], ids[1], unknown, ids[2]];
+    let renewed = pieces.renew_many(&batch, 6_000, 0).await.unwrap();
+
+    assert_eq!(renewed, vec![Some(6_000), None, None, Some(6_000)]);
+    // The lost piece's lease was not extended past its first end.
+    assert_eq!(pieces.len_of(&ids[1], 2_000).await.unwrap(), None);
+    assert_eq!(pieces.len_of(&ids[2], 2_000).await.unwrap(), Some(100));
+}
+
+#[tokio::test]
+async fn a_batch_renewal_asks_the_bucket_for_a_limited_number_of_pieces_at_once() {
+    let store = FakeStore::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let pieces = bucket_store(&store, &directory).await;
+    let ids = store_pieces(&pieces, 100, 1_000).await;
+    // Requests that answer at once would never overlap; these take long
+    // enough that every request the node may send is in flight together.
+    store.slow_heads(Duration::from_millis(50));
+
+    let renewed = pieces.renew_many(&ids, 5_000, 0).await.unwrap();
+
+    assert!(renewed.iter().all(|lease_end| *lease_end == Some(5_000)));
+    let most_at_once = store.contents.lock().unwrap().most_heads_at_once;
+    assert!(most_at_once > 1, "the checks ran one after another");
+    assert!(most_at_once <= MAX_CONCURRENT_PIECE_CHECKS);
+}
+
+#[tokio::test]
+async fn a_batch_renewal_over_http_leaves_out_pieces_the_bucket_lost() {
+    let store = FakeStore::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let url = start_node(&store, "node-1", &directory).await;
+    let http = reqwest::Client::new();
+    let mut ids = Vec::new();
+    for seed in 0..2 {
+        let bytes = piece_bytes(100, seed);
+        let id = PieceId::of(&bytes);
+        let stored = http
+            .put(format!("{url}/pieces/{id}?lease_seconds=60"))
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert!(stored.status().is_success());
+        ids.push(id);
+    }
+    lose_object(&store, &ids[0]);
+
+    let single = |id: PieceId| {
+        http.post(format!("{url}/pieces/{id}/lease?lease_seconds=7200"))
+            .send()
+    };
+    assert_eq!(
+        single(ids[0]).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(single(ids[1]).await.unwrap().status(), StatusCode::OK);
+    let batch = http
+        .post(format!("{url}{BATCH_LEASE_ROUTE}?lease_seconds=7200"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&BatchRenewRequest { pieces: ids }).unwrap())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch: BatchRenewResponse = serde_json::from_slice(&batch.bytes().await.unwrap()).unwrap();
+    assert_eq!(batch.lease_ends[0], None);
+    assert!(batch.lease_ends[1].is_some());
+}
+
+/// Seconds since 1970, on the clock the node reads.
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A coordinator in this process that lists the node `node_id`, signed with
+/// `node_key`, in the fastest class of the starting prices. Returns its URL
+/// and the node's price there.
+async fn start_coordinator_listing(
+    node_key: &SigningKey,
+    node_id: mesh_core::NodeId,
+) -> (String, u64) {
+    let now = unix_seconds();
+    let record = NodeRecord {
+        node_id,
+        url: "http://127.0.0.1:1".into(),
+        operator: "test".into(),
+        network: "test".into(),
+        region: "de".into(),
+        capacity_bytes: 1 << 40,
+        signed_at: now,
+    };
+    let listed = ListedNode {
+        record: Signed::sign(node_key, record),
+        uptime_permille: 1000,
+        audit_pass_permille: None,
+        bandwidth_bits_per_second: Some(2_000_000_000),
+        used_bytes: None,
+        takes_allowance: false,
+        measured_network: None,
+        measured_country: None,
+        operator_id: None,
+        down: false,
+    };
+    let coordinator_key = SigningKey::from_bytes(&[5; 32]);
+    let snapshot = NodeSnapshot {
+        published_at: now,
+        nodes: vec![listed],
+        daily_loss_per_million: None,
+    };
+    let prices = PriceTable::starting(now / 86_400);
+    let price = prices.price_of(NodeClass::Fast).unwrap();
+    let snapshot = serde_json::to_vec(&Signed::sign(&coordinator_key, snapshot)).unwrap();
+    let prices = serde_json::to_vec(&Signed::sign(&coordinator_key, prices)).unwrap();
+    let app = Router::new()
+        .route(
+            NODE_LIST_ROUTE,
+            get(move || {
+                let body = snapshot.clone();
+                async move { body }
+            }),
+        )
+        .route(
+            PRICES_ROUTE,
+            get(move || {
+                let body = prices.clone();
+                async move { body }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, price)
+}
+
+#[tokio::test]
+async fn moving_into_a_tab_charges_nothing_for_a_piece_the_bucket_lost() {
+    let store = FakeStore::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(store.settings("node-1")).unwrap();
+    let data = NodeData::open_with_bucket(directory.path(), bucket)
+        .await
+        .unwrap();
+    let (coordinator, price) = start_coordinator_listing(&data.key, data.identity().node_id).await;
+    let tab = "0123456789abcdef0123456789abcdef";
+    let now = unix_seconds();
+    let balance = 1_000_000_000;
+    data.tabs
+        .pay(tab, balance, now + MONTH_SECONDS, now)
+        .await
+        .unwrap();
+    // The lost piece is large, so that charging for it would stand out from
+    // the cost of the small one.
+    let lost = piece_bytes(1_000_000, 1);
+    let kept = piece_bytes(500, 2);
+    let (lost_id, kept_id) = (PieceId::of(&lost), PieceId::of(&kept));
+    data.pieces.put(&lost_id, &lost, now + 100).await.unwrap();
+    data.pieces.put(&kept_id, &kept, now + 100).await.unwrap();
+    lose_object(&store, &lost_id);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let settings = NodeSettings {
+        require_tokens: Some(coordinator),
+        ..NodeSettings::default()
+    };
+    tokio::spawn(mesh_node::serve(listener, data, settings));
+
+    let moved = reqwest::Client::new()
+        .post(format!("{url}/tabs/{tab}/pieces"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&BatchRenewRequest {
+                pieces: vec![lost_id, kept_id],
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(moved.status(), StatusCode::OK);
+    let moved: BatchRenewResponse = serde_json::from_slice(&moved.bytes().await.unwrap()).unwrap();
+    assert_eq!(moved.lease_ends[0], None);
+    assert!(moved.lease_ends[1].is_some_and(|lease_end| lease_end > now + 100));
+    // Paying nothing into the open tab shows what is left in it.
+    let tabs = TabBook::open(directory.path()).unwrap();
+    let left = tabs.pay(tab, 0, now + MONTH_SECONDS, now).await.unwrap();
+    let spent = balance - left.balance_microtokens;
+    let kept_cost = storage_cost(kept.len() as u64, price, MONTH_SECONDS);
+    assert!(
+        0 < spent && spent <= kept_cost,
+        "the tab was charged {spent}"
+    );
 }

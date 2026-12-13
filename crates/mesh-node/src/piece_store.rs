@@ -21,6 +21,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex as StdMutex, PoisonError};
 
+use futures::StreamExt;
 use mesh_core::PieceId;
 use mesh_core::merkle::{self, GROUP_SEGMENTS, MerkleHash, SEGMENT_BYTES, SegmentProof};
 use tokio::sync::Mutex;
@@ -28,6 +29,13 @@ use tokio::sync::Mutex;
 use crate::bucket::{Bucket, BucketError};
 use crate::lease_table::LeaseTable;
 use crate::piece_directory::PieceDirectory;
+
+/// How many pieces a renewal looks for at once. A batch names up to
+/// `MAX_BATCH_PIECES` pieces, and a bucket answers each look-up with a
+/// request: one after another a batch would take minutes, all at once it
+/// would open thousands of connections. Thirty-two overlap the round trips
+/// well enough and stay a small share of what a bucket accepts.
+pub const MAX_CONCURRENT_PIECE_CHECKS: usize = 32;
 
 /// Pieces and their leases.
 pub struct PieceStore {
@@ -254,13 +262,87 @@ impl PieceStore {
         expires_at: u64,
         now: u64,
     ) -> Result<Option<u64>, StoreError> {
+        let renewed = self.renew_many(&[*id], expires_at, now).await?;
+        Ok(renewed.into_iter().next().flatten())
+    }
+
+    /// Renews every piece in `ids` like [`renew`](Self::renew) and returns,
+    /// for each in the order given, when its lease ends or `None` when the
+    /// node does not hold it. A piece that is not held does not stop the
+    /// others.
+    pub async fn renew_many(
+        &self,
+        ids: &[PieceId],
+        expires_at: u64,
+        now: u64,
+    ) -> Result<Vec<Option<u64>>, StoreError> {
+        let confirmed = self.held_with_bytes(ids, now).await?;
+        let mut lease_ends = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !confirmed.contains(id) {
+                lease_ends.push(None);
+                continue;
+            }
+            lease_ends.push(self.extend_held(id, expires_at, now).await?);
+        }
+        Ok(lease_ends)
+    }
+
+    /// The pieces among `ids` that the node holds at `now` and whose bytes
+    /// are there.
+    ///
+    /// A lease alone does not make a renewal true: the renewal tells the
+    /// client the node can return the piece until the new end, and a disk
+    /// can lose a file and a bucket an object. The look-ups run
+    /// [`MAX_CONCURRENT_PIECE_CHECKS`] at a time and without the lease lock,
+    /// so a slow bucket holds up no upload. The lease may end during them;
+    /// [`extend_held`](Self::extend_held) looks at it once more under the
+    /// lock.
+    pub async fn held_with_bytes(
+        &self,
+        ids: &[PieceId],
+        now: u64,
+    ) -> Result<BTreeSet<PieceId>, StoreError> {
+        // Each piece is looked up once however often a request names it, so
+        // a batch of one id repeated thousands of times costs one request.
+        let mut leased = BTreeSet::new();
+        {
+            let leases = self.leases.lock().await;
+            for id in ids {
+                if leases.expires_at(id)?.is_some_and(|end| end > now) {
+                    leased.insert(*id);
+                }
+            }
+        }
+        let mut checks = futures::stream::iter(leased)
+            .map(|id| async move { self.contains(&id).await.map(|there| (id, there)) })
+            .buffer_unordered(MAX_CONCURRENT_PIECE_CHECKS);
+        let mut present = BTreeSet::new();
+        while let Some(check) = checks.next().await {
+            let (id, there) = check?;
+            if there {
+                present.insert(id);
+            }
+        }
+        Ok(present)
+    }
+
+    /// Makes the lease of `id` end no sooner than `expires_at` and returns
+    /// when it ends, or `None` when the node does not hold the piece at
+    /// `now`. It does not look for the bytes: callers confirm them first, as
+    /// [`held_with_bytes`](Self::held_with_bytes) does.
+    pub async fn extend_held(
+        &self,
+        id: &PieceId,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<Option<u64>, StoreError> {
         let leases = self.leases.lock().await;
-        // A renewal confirms the node can return the piece until the new end,
-        // so it needs a lease that still runs and the bytes themselves. A
-        // lease that has ended is not revived, since its bytes may be gone
-        // already.
-        let is_held = leases.expires_at(id)?.is_some_and(|end| end > now);
-        if !is_held || !self.renewable(id).await? {
+        // A lease that has ended is not revived, since its bytes may be gone
+        // already. A sweep between the caller's look-up and this point
+        // deleted the bytes and the lease row together under this lock, so
+        // it shows here as no lease and nothing is extended.
+        if !leases.expires_at(id)?.is_some_and(|end| end > now) {
             return Ok(None);
         }
         Ok(Some(leases.extend(id, expires_at)?))
@@ -391,19 +473,6 @@ impl PieceStore {
         match &self.bytes {
             PieceBytes::Directory(directory) => Ok(directory.contains(id).await?),
             PieceBytes::Bucket(bucket) => Ok(bucket.len_of(&id.to_string()).await?.is_some()),
-        }
-    }
-
-    /// Whether a renewal of `id` may go ahead as far as its bytes go.
-    ///
-    /// A directory is checked for the file, since a disk can lose one. A
-    /// bucket is not asked: it keeps what it was given, and asking for each
-    /// of the thousands of pieces in a batch renewal would take a request
-    /// each.
-    async fn renewable(&self, id: &PieceId) -> Result<bool, StoreError> {
-        match &self.bytes {
-            PieceBytes::Directory(directory) => Ok(directory.contains(id).await?),
-            PieceBytes::Bucket(_) => Ok(true),
         }
     }
 

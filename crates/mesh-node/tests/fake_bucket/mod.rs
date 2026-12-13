@@ -4,16 +4,18 @@
 //! It answers the requests `mesh_node::Bucket` sends: putting, getting whole
 //! or by range, asking an object's length, and batch deletes. It checks that
 //! every request is signed and that the signed payload hash is the body's,
-//! and counts batch deletes and the object bytes it sends. The signature itself is checked against AWS's
+//! and counts batch deletes, the object bytes it sends and how many HEAD
+//! requests it answers at once. The signature itself is checked against AWS's
 //! own example in `bucket.rs`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use mesh_node::BucketSettings;
@@ -31,6 +33,31 @@ pub struct Contents {
     pub bytes_sent: usize,
     /// Lets a test stall PUT requests; see [`FakeStore::hold_puts`].
     put_gate: Arc<PutGate>,
+    /// How many HEAD requests are being answered now.
+    heads_in_flight: usize,
+    /// The most HEAD requests that were being answered at once.
+    pub most_heads_at_once: usize,
+    /// How long each HEAD request takes to answer; see
+    /// [`FakeStore::slow_heads`].
+    head_delay: Duration,
+}
+
+/// Counts a HEAD request as being answered until it is dropped.
+struct HeadInFlight(Arc<Mutex<Contents>>);
+
+impl HeadInFlight {
+    fn begin(contents: &Arc<Mutex<Contents>>) -> Self {
+        let mut counts = contents.lock().unwrap();
+        counts.heads_in_flight += 1;
+        counts.most_heads_at_once = counts.most_heads_at_once.max(counts.heads_in_flight);
+        HeadInFlight(contents.clone())
+    }
+}
+
+impl Drop for HeadInFlight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().heads_in_flight -= 1;
+    }
 }
 
 /// What a PUT request waits for before the store keeps its object.
@@ -68,6 +95,14 @@ impl FakeStore {
     pub async fn hold_puts(&self) -> OwnedRwLockWriteGuard<()> {
         let hold = self.contents.lock().unwrap().put_gate.hold.clone();
         hold.write_owned().await
+    }
+
+    /// Makes every HEAD request take `delay` to answer, so that requests
+    /// sent together overlap, and starts counting the most that overlap.
+    pub fn slow_heads(&self, delay: Duration) {
+        let mut contents = self.contents.lock().unwrap();
+        contents.head_delay = delay;
+        contents.most_heads_at_once = 0;
     }
 
     /// Waits until a PUT request has arrived at the store.
@@ -133,12 +168,21 @@ async fn put_object(
 /// Answers GET and, through axum, HEAD, with a `Range` of one span if asked.
 async fn get_object(
     State(contents): Shared,
+    method: Method,
     Path((bucket, key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     if !is_signed(&headers, &[]) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let _counted = if method == Method::HEAD {
+        let counted = HeadInFlight::begin(&contents);
+        let delay = contents.lock().unwrap().head_delay;
+        tokio::time::sleep(delay).await;
+        Some(counted)
+    } else {
+        None
+    };
     let mut contents = contents.lock().unwrap();
     let Some(object) = contents.objects.get(&(bucket, key)).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
