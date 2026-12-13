@@ -16,8 +16,21 @@
 		{ id: '/(app)/account', label: 'Account' }
 	] as const;
 
+	let sectionBar = $state<HTMLElement | null>(null);
 	let signingOut = $state(false);
 	let signOutError = $state<string | null>(null);
+
+	// The bar scrolls sideways on a phone and opens scrolled to the left, so
+	// the current section could sit out of view. Reading the route id makes
+	// this run again whenever the page changes. `block: 'nearest'` keeps the
+	// page itself from scrolling up or down.
+	$effect(() => {
+		// The id is read only to subscribe to it, as the effect has no other
+		// dependency on the route.
+		void page.route.id;
+		const currentLink = sectionBar?.querySelector('a[aria-current="page"]');
+		currentLink?.scrollIntoView({ block: 'nearest', inline: 'center' });
+	});
 
 	async function signOut() {
 		signingOut = true;
@@ -47,7 +60,7 @@
 		{#if signOutError !== null}
 			<p class="notice error" role="alert">Could not sign out. {signOutError}</p>
 		{/if}
-		<nav aria-label="Sections">
+		<nav aria-label="Sections" bind:this={sectionBar}>
 			{#each sections as section (section.id)}
 				<a
 					href={resolve(section.id)}
