@@ -84,15 +84,8 @@ pub async fn sign_up(
     }
     let account = read_account(&arguments.account)?;
     let password = read_password()?;
-    mesh_client::sign_in::sign_up(
-        client,
-        coordinator,
-        email,
-        &password,
-        &account,
-        KdfParams::DEFAULT,
-    )
-    .await?;
+    mesh_client::sign_in::sign_up(client, coordinator, email, &password, KdfParams::DEFAULT)
+        .await?;
     let list = load_node_list(client, &arguments.nodes).await?;
     let coordinators = read_coordinator_list(&arguments.nodes)?;
     let session = Session {

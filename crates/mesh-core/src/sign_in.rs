@@ -2,24 +2,25 @@
 //!
 //! People sign in with an email and a password, though no server holds their
 //! data. The device stretches the password with Argon2id under a salt the
-//! coordinator keeps, and splits the result in two:
+//! coordinator keeps, into the auth key:
 //!
 //! ```text
-//! Argon2id(password, salt) = auth key ‖ wrapping key
+//! Argon2id(password, salt) = auth key
 //! ```
 //!
-//! The auth key goes to the coordinator, which keeps only its hash and so can
-//! check a sign-in without being able to make one. The wrapping key never
-//! leaves the device: it seals the account's secret, and the coordinator
-//! keeps that locked secret without being able to open it.
+//! The coordinator keeps only the hash of the auth key and so can check a
+//! sign-in without being able to make one. It holds nothing of the account's
+//! secret: that lives in the mesh, where a device finds it from the email
+//! and password alone. The auth key is what tokens and mailbox keys are asked
+//! for with.
 //!
 //! - `POST /accounts` with a [`SignUpRequest`] creates an account, or answers
 //!   `409 Conflict` when the email has one.
 //! - `POST /sign-in/salt` with a [`SaltRequest`] returns a [`SaltResponse`].
 //!   An email without an account gets a made-up salt that stays the same,
 //!   so the answer does not tell who has an account.
-//! - `POST /sign-in` with a [`SignInRequest`] returns a [`SignInResponse`],
-//!   or `401 Unauthorized` when the auth key is wrong.
+//! - `POST /sign-in` with a [`SignInRequest`] answers `204 No Content` when
+//!   the auth key is the account's, or `401 Unauthorized` when it is wrong.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +28,11 @@ use serde::{Deserialize, Serialize};
 pub const ACCOUNTS_ROUTE: &str = "/accounts";
 /// The route that hands out an account's salt.
 pub const SALT_ROUTE: &str = "/sign-in/salt";
-/// The route that checks an auth key and hands out the locked secret.
+/// The route that checks an auth key.
 pub const SIGN_IN_ROUTE: &str = "/sign-in";
 
 /// The bytes of a salt.
 pub const SALT_BYTES: usize = 16;
-
-/// The most bytes a locked secret may have: a 32-byte secret sealed with a
-/// nonce and tag takes 72, and the rest is room for a later format.
-pub const MAX_LOCKED_SECRET_BYTES: usize = 256;
 
 /// How hard Argon2id works on a password. Kept with the salt, so the cost can
 /// rise for new accounts without breaking old ones.
@@ -65,9 +62,6 @@ pub struct SignUpRequest {
     pub kdf: KdfParams,
     #[serde(with = "hex")]
     pub auth_key: [u8; 32],
-    /// The account's secret, sealed under the wrapping key.
-    #[serde(with = "hex")]
-    pub locked_secret: Vec<u8>,
 }
 
 /// Asks for the salt of an email.
@@ -90,13 +84,6 @@ pub struct SignInRequest {
     pub email: String,
     #[serde(with = "hex")]
     pub auth_key: [u8; 32],
-}
-
-/// The account's secret, still sealed under the wrapping key.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SignInResponse {
-    #[serde(with = "hex")]
-    pub locked_secret: Vec<u8>,
 }
 
 /// An email in the one form accounts are kept under, so `Ana@Example.org `

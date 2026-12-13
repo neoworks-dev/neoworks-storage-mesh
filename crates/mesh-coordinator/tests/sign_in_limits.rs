@@ -46,7 +46,6 @@ async fn sign_up(coordinator: &str, email: &str) {
             iterations: 1,
         },
         auth_key: RIGHT_KEY,
-        locked_secret: vec![3; 72],
     };
     let json = serde_json::to_vec(&request).unwrap();
     let response = post(coordinator, ACCOUNTS_ROUTE, json).await;

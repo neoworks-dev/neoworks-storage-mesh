@@ -327,16 +327,9 @@ async fn nodes_that_require_tokens_are_paid_for_rebuilt_pieces() {
         iterations: 1,
     };
     let account = Account::generate();
-    sign_up(
-        &client,
-        &coordinator,
-        "ana@example.org",
-        "pw",
-        &account,
-        cheap,
-    )
-    .await
-    .unwrap();
+    sign_up(&client, &coordinator, "ana@example.org", "pw", cheap)
+        .await
+        .unwrap();
     let auth = auth_key(&client, &coordinator, "ana@example.org", "pw")
         .await
         .unwrap();

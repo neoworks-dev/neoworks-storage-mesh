@@ -74,16 +74,9 @@ async fn start_with_account() -> (
         memory_kib: 8,
         iterations: 1,
     };
-    sign_up(
-        &client,
-        &coordinator,
-        "ana@example.org",
-        "pw",
-        &Account::generate(),
-        cheap,
-    )
-    .await
-    .unwrap();
+    sign_up(&client, &coordinator, "ana@example.org", "pw", cheap)
+        .await
+        .unwrap();
     let auth = auth_key(&client, &coordinator, "ana@example.org", "pw")
         .await
         .unwrap();

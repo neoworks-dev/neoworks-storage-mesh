@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use mesh_core::sign_in::{
-    ACCOUNTS_ROUTE, MAX_LOCKED_SECRET_BYTES, SALT_ROUTE, SIGN_IN_ROUTE, SaltRequest, SaltResponse,
-    SignInRequest, SignInResponse, SignUpRequest,
+    ACCOUNTS_ROUTE, SALT_ROUTE, SIGN_IN_ROUTE, SaltRequest, SaltResponse, SignInRequest,
+    SignUpRequest,
 };
 
 use crate::accounts::SignedUp;
@@ -36,12 +36,6 @@ async fn sign_up(
     if !is_email(&request.email) {
         return (StatusCode::BAD_REQUEST, "not an email address").into_response();
     }
-    // The secret is stored as given; without a limit, sign-ups could fill
-    // the coordinator's disk.
-    if request.locked_secret.len() > MAX_LOCKED_SECRET_BYTES {
-        let reason = format!("a locked secret has at most {MAX_LOCKED_SECRET_BYTES} bytes");
-        return (StatusCode::BAD_REQUEST, reason).into_response();
-    }
     match coordinator.accounts.sign_up(&request).await {
         Ok(SignedUp::Created) => StatusCode::CREATED.into_response(),
         Ok(SignedUp::Taken) => (StatusCode::CONFLICT, "this email has an account").into_response(),
@@ -60,7 +54,7 @@ async fn salt(
     }
 }
 
-/// `POST /sign-in`: the locked secret, for the right auth key.
+/// `POST /sign-in`: whether the auth key is the account's.
 async fn sign_in(
     State(coordinator): State<Coordinator>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
@@ -74,7 +68,7 @@ async fn sign_in(
     )
     .await;
     match checked {
-        Ok(locked_secret) => Json(SignInResponse { locked_secret }).into_response(),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -106,9 +100,9 @@ impl IntoResponse for SignInRefusal {
     }
 }
 
-/// The locked secret of `email` when `auth_key` is the account's. Every route
-/// that takes an auth key checks it here, so none of them lets anyone guess
-/// past the limits of [`FailedSignIns`].
+/// Checks that `auth_key` is the account's of `email`. Every route that takes
+/// an auth key checks it here, so none of them lets anyone guess past the
+/// limits of [`FailedSignIns`].
 ///
 /// [`FailedSignIns`]: crate::sign_in_limits::FailedSignIns
 pub async fn check_sign_in(
@@ -116,7 +110,7 @@ pub async fn check_sign_in(
     address: IpAddr,
     email: &str,
     auth_key: &[u8; 32],
-) -> Result<Vec<u8>, SignInRefusal> {
+) -> Result<(), SignInRefusal> {
     let now = unix_now();
     // Held until the attempt is counted: otherwise a guesser sending many
     // attempts at once would have them all checked before the first failure
@@ -127,17 +121,17 @@ pub async fn check_sign_in(
     if let Some(seconds) = failed_sign_ins.wait(email, address, now) {
         return Err(SignInRefusal::Locked(seconds));
     }
-    let held = coordinator
+    let right_key = coordinator
         .accounts
-        .sign_in(email, auth_key)
+        .check_auth_key(email, auth_key)
         .await
         .map_err(SignInRefusal::Database)?;
-    let Some(locked_secret) = held else {
+    if !right_key {
         failed_sign_ins.record_failure(email, address, now);
         return Err(SignInRefusal::WrongKey);
-    };
+    }
     failed_sign_ins.record_success(email);
-    Ok(locked_secret)
+    Ok(())
 }
 
 /// Whether `email` could be an address: short enough, with something on

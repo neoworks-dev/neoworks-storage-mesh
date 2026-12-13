@@ -1,23 +1,20 @@
-//! Signing up and signing in with an email and a password.
+//! Signing up with a coordinator and proving an email and password to it.
 //!
 //! The password never leaves the device. Argon2id stretches it under the
-//! account's salt into an auth key, which the coordinator checks, and a
-//! wrapping key, which seals the account's secret. The coordinator keeps the
-//! sealed secret and hands it to whoever proves the auth key; only the
-//! device that knows the password can open it. `mesh_core::sign_in`
-//! describes the requests.
+//! account's salt into an auth key, which the coordinator checks before it
+//! hands out tokens or takes a mailbox key. The coordinator keeps nothing
+//! of the account's secret; `sign_in_bundle` keeps that in the mesh, where
+//! a new device signs in from. `mesh_core::sign_in` describes the requests.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use mesh_core::sign_in::{
     ACCOUNTS_ROUTE, KdfParams, SALT_BYTES, SALT_ROUTE, SIGN_IN_ROUTE, SaltRequest, SaltResponse,
-    SignInRequest, SignInResponse, SignUpRequest,
+    SignInRequest, SignUpRequest,
 };
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::account::Account;
-use crate::encryption::{MessageKey, open_message, seal_message};
 use crate::node_client::NodeClient;
 
 /// Why signing up or in failed.
@@ -37,25 +34,22 @@ pub enum SignInError {
     BadKdf,
 }
 
-/// Creates an account for `email` on `coordinator`, holding `account`'s
-/// secret locked under `password`, with Argon2 at `kdf`.
+/// Creates an account for `email` on `coordinator`, which will check
+/// `password` by its auth key, with Argon2 at `kdf`.
 pub async fn sign_up(
     client: &NodeClient,
     coordinator: &str,
     email: &str,
     password: &str,
-    account: &Account,
     kdf: KdfParams,
 ) -> Result<(), SignInError> {
     let mut salt = [0u8; SALT_BYTES];
     getrandom::fill(&mut salt).expect("the operating system's random source works");
-    let (auth_key, wrapping_key) = stretch(password, &salt, kdf)?;
     let request = SignUpRequest {
         email: email.to_string(),
         salt,
         kdf,
-        auth_key,
-        locked_secret: seal_message(&wrapping_key, &account.secret()),
+        auth_key: stretch(password, &salt, kdf)?,
     };
     let response = post(client, coordinator, ACCOUNTS_ROUTE, &request).await?;
     match response.status() {
@@ -65,29 +59,24 @@ pub async fn sign_up(
     }
 }
 
-/// Signs in as `email` on `coordinator` and returns the account's secret.
-pub async fn sign_in(
+/// Checks that `coordinator` accepts `email` with `password`, which it does
+/// when they stretch into the account's auth key.
+pub async fn check_password(
     client: &NodeClient,
     coordinator: &str,
     email: &str,
     password: &str,
-) -> Result<Account, SignInError> {
-    let (auth_key, wrapping_key) = credentials(client, coordinator, email, password).await?;
+) -> Result<(), SignInError> {
     let request = SignInRequest {
         email: email.to_string(),
-        auth_key,
+        auth_key: auth_key(client, coordinator, email, password).await?,
     };
     let response = post(client, coordinator, SIGN_IN_ROUTE, &request).await?;
-    if response.status() == StatusCode::UNAUTHORIZED {
-        return Err(SignInError::WrongPassword);
+    match response.status() {
+        status if status.is_success() => Ok(()),
+        StatusCode::UNAUTHORIZED => Err(SignInError::WrongPassword),
+        _ => Err(refused(response).await),
     }
-    let answer: SignInResponse = read(response).await?;
-    let secret = open_message(&wrapping_key, &answer.locked_secret)
-        .map_err(|_| SignInError::UnexpectedAnswer)?;
-    let secret: [u8; 32] = secret
-        .try_into()
-        .map_err(|_| SignInError::UnexpectedAnswer)?;
-    Ok(Account::from_secret(secret))
 }
 
 /// The auth key of `email` with `password`, which other requests to the
@@ -98,18 +87,6 @@ pub async fn auth_key(
     email: &str,
     password: &str,
 ) -> Result<[u8; 32], SignInError> {
-    let (auth_key, _) = credentials(client, coordinator, email, password).await?;
-    Ok(auth_key)
-}
-
-/// The auth key and wrapping key of `email` with `password`, under the salt
-/// the coordinator keeps.
-async fn credentials(
-    client: &NodeClient,
-    coordinator: &str,
-    email: &str,
-    password: &str,
-) -> Result<([u8; 32], MessageKey), SignInError> {
     let request = SaltRequest {
         email: email.to_string(),
     };
@@ -117,25 +94,21 @@ async fn credentials(
     stretch(password, &salt.salt, salt.kdf)
 }
 
-/// The auth key and wrapping key `password` stretches into under `salt`.
+/// The auth key `password` stretches into under `salt`.
 fn stretch(
     password: &str,
     salt: &[u8; SALT_BYTES],
     kdf: KdfParams,
-) -> Result<([u8; 32], MessageKey), SignInError> {
+) -> Result<[u8; 32], SignInError> {
     // One lane: a phone has few cores to spare, and more lanes would only
     // help an attacker with many.
-    let params = Params::new(kdf.memory_kib, kdf.iterations, 1, Some(64))
-        .map_err(|_| SignInError::BadKdf)?;
-    let mut stretched = [0u8; 64];
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), salt, &mut stretched)
+    let params = Params::new(kdf.memory_kib, kdf.iterations, 1, Some(32))
         .map_err(|_| SignInError::BadKdf)?;
     let mut auth_key = [0u8; 32];
-    let mut wrapping_key = [0u8; 32];
-    auth_key.copy_from_slice(&stretched[..32]);
-    wrapping_key.copy_from_slice(&stretched[32..]);
-    Ok((auth_key, MessageKey::from_bytes(wrapping_key)))
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, &mut auth_key)
+        .map_err(|_| SignInError::BadKdf)?;
+    Ok(auth_key)
 }
 
 async fn post(
@@ -183,20 +156,17 @@ mod tests {
 
     #[test]
     fn the_same_password_and_salt_stretch_the_same_way() {
-        let (auth, wrapping) = stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
-        let (auth_again, wrapping_again) =
-            stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
+        let auth = stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
+        let auth_again = stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
 
         assert_eq!(auth, auth_again);
-        let sealed = seal_message(&wrapping, b"secret");
-        assert_eq!(open_message(&wrapping_again, &sealed).unwrap(), b"secret");
     }
 
     #[test]
     fn another_password_or_salt_stretches_differently() {
-        let (auth, _) = stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
-        let (other_password, _) = stretch("battery staple", &[1; SALT_BYTES], CHEAP).unwrap();
-        let (other_salt, _) = stretch("correct horse", &[2; SALT_BYTES], CHEAP).unwrap();
+        let auth = stretch("correct horse", &[1; SALT_BYTES], CHEAP).unwrap();
+        let other_password = stretch("battery staple", &[1; SALT_BYTES], CHEAP).unwrap();
+        let other_salt = stretch("correct horse", &[2; SALT_BYTES], CHEAP).unwrap();
 
         assert_ne!(auth, other_password);
         assert_ne!(auth, other_salt);

@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use mesh_client::NodeClient;
-use mesh_client::account::Account;
 use mesh_client::sign_in::{auth_key, sign_up};
 use mesh_client::tokens::{TokenError, get_tokens, token_key};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
@@ -59,16 +58,9 @@ async fn start() -> (TempDir, String, CoordinatorList, [u8; 32]) {
     };
     tokio::spawn(mesh_coordinator::serve(listener, data, settings));
     let client = NodeClient::new().unwrap();
-    sign_up(
-        &client,
-        &url,
-        "ana@example.org",
-        "pw",
-        &Account::generate(),
-        CHEAP,
-    )
-    .await
-    .unwrap();
+    sign_up(&client, &url, "ana@example.org", "pw", CHEAP)
+        .await
+        .unwrap();
     let auth = auth_key(&client, &url, "ana@example.org", "pw")
         .await
         .unwrap();

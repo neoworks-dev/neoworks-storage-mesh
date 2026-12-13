@@ -196,7 +196,7 @@ async fn mailbox_keys_are_found_by_email_and_unknown_emails_look_alike() {
         memory_kib: 8,
         iterations: 1,
     };
-    sign_up(&client, &coordinator, "ana@example.org", "pw", &ana, cheap)
+    sign_up(&client, &coordinator, "ana@example.org", "pw", cheap)
         .await
         .unwrap();
     let auth = auth_key(&client, &coordinator, "ana@example.org", "pw")

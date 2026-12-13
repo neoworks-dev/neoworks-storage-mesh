@@ -1,9 +1,9 @@
 //! Accounts for signing in, in `<data>/accounts.sqlite3`.
 //!
 //! Per account the coordinator keeps the salt and cost to stretch the
-//! password with, the BLAKE3 hash of the auth key, and the account's secret
-//! sealed under a key it never sees. It learns that an email has an account
-//! and nothing about what the account stores or where.
+//! password with, and the BLAKE3 hash of the auth key. It learns that an
+//! email has an account and nothing about what the account stores or where;
+//! the account's secret is kept in the mesh, not here.
 //!
 //! A stolen database still lets an attacker guess passwords offline, one
 //! Argon2id run per guess. Deriving the password key through an OPRF with a
@@ -38,12 +38,11 @@ impl Accounts {
         let connection = Connection::open(directory.join("accounts.sqlite3"))?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS account (
-                 email         TEXT PRIMARY KEY,
-                 salt          BLOB NOT NULL,
-                 memory_kib    INTEGER NOT NULL,
-                 iterations    INTEGER NOT NULL,
-                 auth_hash     BLOB NOT NULL,
-                 locked_secret BLOB NOT NULL
+                 email      TEXT PRIMARY KEY,
+                 salt       BLOB NOT NULL,
+                 memory_kib INTEGER NOT NULL,
+                 iterations INTEGER NOT NULL,
+                 auth_hash  BLOB NOT NULL
              );",
         )?;
         Ok(Accounts {
@@ -60,15 +59,14 @@ impl Accounts {
         let auth_hash = blake3::hash(&request.auth_key);
         let inserted = connection.execute(
             "INSERT OR IGNORE INTO account
-                 (email, salt, memory_kib, iterations, auth_hash, locked_secret)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (email, salt, memory_kib, iterations, auth_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 normalize_email(&request.email),
                 request.salt,
                 request.kdf.memory_kib,
                 request.kdf.iterations,
-                auth_hash.as_bytes(),
-                request.locked_secret
+                auth_hash.as_bytes()
             ],
         )?;
         Ok(if inserted == 1 {
@@ -98,29 +96,22 @@ impl Accounts {
         Ok(held.unwrap_or_else(|| (self.fake_salt(&email), KdfParams::DEFAULT)))
     }
 
-    /// The locked secret of `email`, when `auth_key` is the account's.
-    pub async fn sign_in(
-        &self,
-        email: &str,
-        auth_key: &[u8; 32],
-    ) -> rusqlite::Result<Option<Vec<u8>>> {
+    /// Whether `auth_key` is the auth key of the account of `email`.
+    pub async fn check_auth_key(&self, email: &str, auth_key: &[u8; 32]) -> rusqlite::Result<bool> {
         let connection = self.connection.lock().await;
-        let held: Option<([u8; 32], Vec<u8>)> = connection
+        let held: Option<[u8; 32]> = connection
             .query_row(
-                "SELECT auth_hash, locked_secret FROM account WHERE email = ?1",
+                "SELECT auth_hash FROM account WHERE email = ?1",
                 params![normalize_email(email)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?;
-        let Some((auth_hash, locked_secret)) = held else {
-            return Ok(None);
+        let Some(auth_hash) = held else {
+            return Ok(false);
         };
         // `blake3::Hash` compares in constant time, so the time an answer
         // takes says nothing about how much of a guessed key was right.
-        if blake3::hash(auth_key) != blake3::Hash::from(auth_hash) {
-            return Ok(None);
-        }
-        Ok(Some(locked_secret))
+        Ok(blake3::hash(auth_key) == blake3::Hash::from(auth_hash))
     }
 
     fn fake_salt(&self, email: &str) -> [u8; SALT_BYTES] {
@@ -150,7 +141,6 @@ mod tests {
                 iterations: 1,
             },
             auth_key: [2; 32],
-            locked_secret: vec![3; 72],
         }
     }
 
@@ -172,22 +162,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_right_auth_key_gets_the_locked_secret() {
+    async fn only_the_accounts_own_auth_key_checks_out() {
         let (_directory, accounts) = accounts();
         accounts.sign_up(&request("ana@example.org")).await.unwrap();
 
-        assert_eq!(
-            accounts.sign_in("ana@example.org", &[2; 32]).await.unwrap(),
-            Some(vec![3; 72])
+        assert!(
+            accounts
+                .check_auth_key("ana@example.org", &[2; 32])
+                .await
+                .unwrap()
         );
-        assert_eq!(
-            accounts.sign_in("ana@example.org", &[4; 32]).await.unwrap(),
-            None
+        assert!(
+            !accounts
+                .check_auth_key("ana@example.org", &[4; 32])
+                .await
+                .unwrap()
         );
-        assert_eq!(
-            accounts.sign_in("bob@example.org", &[2; 32]).await.unwrap(),
-            None
+        assert!(
+            !accounts
+                .check_auth_key("bob@example.org", &[2; 32])
+                .await
+                .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_stores_no_secret() {
+        let (directory, accounts) = accounts();
+        accounts.sign_up(&request("ana@example.org")).await.unwrap();
+
+        // Whatever the table holds besides the email is what a stolen
+        // database would hand over, so list its columns.
+        let connection = Connection::open(directory.path().join("accounts.sqlite3")).unwrap();
+        let mut statement = connection
+            .prepare("SELECT name FROM pragma_table_info('account') ORDER BY cid")
+            .unwrap();
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            ["email", "salt", "memory_kib", "iterations", "auth_hash"]
+        );
+        // The hash is the only thing that comes from the auth key, and it is
+        // not the key itself.
+        let auth_hash: Vec<u8> = connection
+            .query_row("SELECT auth_hash FROM account", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auth_hash, blake3::hash(&[2; 32]).as_bytes());
     }
 
     #[tokio::test]
