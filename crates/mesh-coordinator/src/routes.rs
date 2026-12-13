@@ -25,6 +25,7 @@ use crate::chunk_routes;
 use crate::clock::unix_now;
 use crate::earnings::{Earnings, Linked};
 use crate::gateway;
+use crate::gateway_limits::GatewayUsage;
 use crate::mailbox_key_routes;
 use crate::mailbox_keys::MailboxKeys;
 use crate::price_book::LatestPrices;
@@ -47,6 +48,8 @@ pub struct Coordinator {
     /// only the chunks it is a keeper of.
     pub chunk_owners: Option<Arc<CoordinatorList>>,
     pub failed_sign_ins: Arc<Mutex<FailedSignIns>>,
+    /// What the gateway has carried for each client address lately.
+    pub gateway_usage: Arc<Mutex<GatewayUsage>>,
     pub mailbox_keys: Arc<MailboxKeys>,
     pub tokens: Arc<TokenIssuer>,
     /// The coordinator's key, which signs token keys and mailbox keys.
@@ -76,7 +79,7 @@ pub fn router(coordinator: Coordinator) -> Router {
         .merge(token_routes::routes())
         .merge(chunk_routes::routes())
         .merge(mailbox_key_routes::routes())
-        .merge(gateway::routes())
+        .merge(gateway::routes(coordinator.clone()))
         .with_state(coordinator)
 }
 

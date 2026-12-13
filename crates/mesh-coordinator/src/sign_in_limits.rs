@@ -13,9 +13,11 @@
 //! The counts live in memory, so a restart of the coordinator forgets them.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
 use mesh_core::sign_in::normalize_email;
+
+use crate::client_network::network_of;
 
 /// Failures in a row that are answered as usual. Enough for someone who
 /// mistypes their password a few times.
@@ -139,16 +141,9 @@ impl Failures {
 
 /// The email and the address that a sign-in is counted against.
 fn counted(email: &str, address: IpAddr) -> [Counted; 2] {
-    let address = match address.to_canonical() {
-        IpAddr::V4(address) => IpAddr::V4(address),
-        IpAddr::V6(address) => {
-            let network = address.to_bits() & !u128::from(u64::MAX);
-            IpAddr::V6(Ipv6Addr::from_bits(network))
-        }
-    };
     [
         Counted::Email(normalize_email(email)),
-        Counted::Address(address),
+        Counted::Address(network_of(address)),
     ]
 }
 

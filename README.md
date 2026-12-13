@@ -43,7 +43,8 @@ devices are off. With several coordinators, each chunk is registered with
 two of them, and the second repairs it while the first is offline. Every
 coordinator also runs a gateway under `/gateway` that forwards pieces and
 pointers between web pages and listed nodes, since pages served over HTTPS
-can't call nodes that speak plain HTTP.
+can't call nodes that speak plain HTTP. Each client address may move only so
+much through it per minute, and is refused with `429` beyond that.
 
 Storage is paid in tokens worth 0.1 euro cents each, signed blind so that
 nodes and coordinators can't tell whose they are. Nodes never set prices:

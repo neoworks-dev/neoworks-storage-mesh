@@ -8,14 +8,24 @@
 //! piece must hash to its id and a pointer must carry its owner's
 //! signature. It answers any origin, since everything it carries is
 //! encrypted or signed and no request carries a credential.
+//!
+//! Since anyone can call it, each client address may only make so many
+//! requests and move so many bytes per minute ([`gateway_limits`]); more are
+//! refused with `429 Too Many Requests`.
+//!
+//! [`gateway_limits`]: crate::gateway_limits
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, RawQuery, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, CONTENT_TYPE,
+    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, CONTENT_LENGTH, CONTENT_TYPE,
+    RETRY_AFTER,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router, middleware};
@@ -24,10 +34,11 @@ use mesh_core::pointer::{Pointer, parse_owner};
 use mesh_core::protocol::{MAX_PIECE_BYTES, piece_path, pointer_path};
 use mesh_core::{NodeId, PieceId};
 
+use crate::clock::unix_now;
 use crate::routes::Coordinator;
 
-/// The gateway routes.
-pub fn routes() -> Router<Coordinator> {
+/// The gateway routes, which count their use in `coordinator`.
+pub fn routes(coordinator: Coordinator) -> Router<Coordinator> {
     Router::new()
         .route(
             GATEWAY_PIECE_ROUTE,
@@ -38,7 +49,73 @@ pub fn routes() -> Router<Coordinator> {
             get(get_pointer).put(put_pointer).options(preflight),
         )
         .layer(DefaultBodyLimit::max(MAX_PIECE_BYTES))
+        .layer(middleware::from_fn_with_state(coordinator, limit_client))
+        // Outermost, so that a refusal carries the headers a browser needs
+        // to read it.
         .layer(middleware::map_response(allow_any_origin))
+}
+
+/// Refuses a client that has used up its share of the gateway, and counts
+/// what everyone else's request and answer carry.
+async fn limit_client(
+    State(coordinator): State<Coordinator>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let address = address.ip();
+    {
+        let mut usage = coordinator.gateway_usage.lock().await;
+        let now = unix_now();
+        if let Some(seconds) = usage.wait(address, now) {
+            return too_many_requests(seconds);
+        }
+        // Counted before the request is carried out, so many requests sent
+        // at once cannot all pass before the first is counted.
+        usage.record(address, 1, 0, now);
+    }
+
+    // The body is read here to count it however it is sent. A client that
+    // sends chunks without a length would otherwise upload for free.
+    let (parts, body) = request.into_parts();
+    let Some(body) = read_body(body, &parts.headers).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    count_bytes(&coordinator, address, body.len() as u64).await;
+
+    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    // Every answer of the gateway is a whole body held in memory, so its
+    // length is known.
+    let answered = response.body().size_hint().exact().unwrap_or(0);
+    count_bytes(&coordinator, address, answered).await;
+    response
+}
+
+/// Counts `bytes` that passed the gateway for `address`.
+async fn count_bytes(coordinator: &Coordinator, address: IpAddr, bytes: u64) {
+    let mut usage = coordinator.gateway_usage.lock().await;
+    usage.record(address, 0, bytes, unix_now());
+}
+
+/// The request body, or `None` when it is longer than a piece can be. A body
+/// that fails to arrive is answered the same way: its sender has gone.
+async fn read_body(body: Body, headers: &HeaderMap) -> Option<Bytes> {
+    // A declared length is checked before any of the body is read.
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<usize>().ok());
+    if declared.is_some_and(|length| length > MAX_PIECE_BYTES) {
+        return None;
+    }
+    to_bytes(body, MAX_PIECE_BYTES).await.ok()
+}
+
+/// `429 Too Many Requests`, with how many seconds to wait.
+fn too_many_requests(seconds: u64) -> Response {
+    let reason = format!("too many requests to the gateway; try again in {seconds} seconds");
+    let retry_after = [(RETRY_AFTER, seconds.to_string())];
+    (StatusCode::TOO_MANY_REQUESTS, retry_after, reason).into_response()
 }
 
 /// `GET /gateway/{node}/pieces/{id}`: the piece from the node, once it
@@ -235,10 +312,14 @@ async fn preflight() -> Response {
     response
 }
 
-/// Lets pages of any origin read the gateway's answers.
+/// Lets pages of any origin read the gateway's answers, including how long
+/// to wait after a `429`.
 async fn allow_any_origin(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    let headers = response.headers_mut();
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("retry-after"),
+    );
     response
 }

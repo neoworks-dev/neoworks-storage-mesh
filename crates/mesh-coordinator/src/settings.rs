@@ -72,6 +72,14 @@ pub struct CoordinatorSettings {
     /// How long before its data runs out such an account gets the final
     /// warning.
     pub final_warning_before: Duration,
+    /// The requests one client address may make to the gateway per minute;
+    /// more are refused with `429 Too Many Requests` until the minute has
+    /// passed.
+    pub gateway_requests_per_minute: u32,
+    /// The bytes one client address may send and receive through the gateway
+    /// per minute, with the same refusal. A single request may take a client
+    /// past it, by at most one piece in each direction.
+    pub gateway_bytes_per_minute: u64,
 }
 
 impl Default for CoordinatorSettings {
@@ -83,7 +91,9 @@ impl Default for CoordinatorSettings {
     /// hour; chunks looked over every five minutes, with an hour's wait while
     /// a spare is left, and every chunk kept; no tables to locate nodes in;
     /// warnings a week into the month and three days before the end, looked
-    /// for every hour.
+    /// for every hour; the gateway answers a client address 600 requests and
+    /// 512 MiB a minute, ten requests a second and about 70 Mbit/s, which
+    /// leaves a web app room to move several pieces at once.
     fn default() -> Self {
         CoordinatorSettings {
             probe_interval: Duration::from_secs(5 * 60),
@@ -107,6 +117,8 @@ impl Default for CoordinatorSettings {
             warning_interval: Duration::from_secs(60 * 60),
             first_warning_after: Duration::from_secs(7 * 24 * 60 * 60),
             final_warning_before: Duration::from_secs(3 * 24 * 60 * 60),
+            gateway_requests_per_minute: 600,
+            gateway_bytes_per_minute: 512 * 1024 * 1024,
         }
     }
 }

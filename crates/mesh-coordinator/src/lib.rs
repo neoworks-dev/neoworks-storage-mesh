@@ -35,11 +35,13 @@ mod audit_log;
 mod audits;
 mod chunk_book;
 mod chunk_routes;
+mod client_network;
 mod clock;
 mod coordinator_key;
 mod earnings;
 mod expiry_warnings;
 mod gateway;
+mod gateway_limits;
 mod locate;
 mod mailbox_key_routes;
 mod mailbox_keys;
@@ -78,6 +80,7 @@ use crate::audits::Auditor;
 use crate::chunk_book::ChunkBook;
 use crate::earnings::Earnings;
 use crate::expiry_warnings::ExpiryWarnings;
+use crate::gateway_limits::GatewayUsage;
 use crate::locate::Locator;
 use crate::mailbox_keys::MailboxKeys;
 use crate::measurements::Measurements;
@@ -235,6 +238,10 @@ pub async fn serve(
         chunks,
         chunk_owners,
         failed_sign_ins: Arc::new(Mutex::new(FailedSignIns::new())),
+        gateway_usage: Arc::new(Mutex::new(GatewayUsage::new(
+            settings.gateway_requests_per_minute,
+            settings.gateway_bytes_per_minute,
+        ))),
         mailbox_keys: Arc::new(data.mailbox_keys),
         tokens: tokens.clone(),
         key: data.key.clone(),
