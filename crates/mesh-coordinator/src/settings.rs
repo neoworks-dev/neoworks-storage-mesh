@@ -91,9 +91,10 @@ impl Default for CoordinatorSettings {
     /// hour; chunks looked over every five minutes, with an hour's wait while
     /// a spare is left, and every chunk kept; no tables to locate nodes in;
     /// warnings a week into the month and three days before the end, looked
-    /// for every hour; the gateway answers a client address 600 requests and
-    /// 512 MiB a minute, ten requests a second and about 70 Mbit/s, which
-    /// leaves a web app room to move several pieces at once.
+    /// for every hour; the gateway answers a client address 3000 requests and
+    /// 512 MiB a minute, 50 requests a second and about 70 Mbit/s. An album
+    /// of a few hundred photos takes several pieces per photo, so a lower
+    /// request limit would be hit long before the byte limit.
     fn default() -> Self {
         CoordinatorSettings {
             probe_interval: Duration::from_secs(5 * 60),
@@ -117,7 +118,7 @@ impl Default for CoordinatorSettings {
             warning_interval: Duration::from_secs(60 * 60),
             first_warning_after: Duration::from_secs(7 * 24 * 60 * 60),
             final_warning_before: Duration::from_secs(3 * 24 * 60 * 60),
-            gateway_requests_per_minute: 600,
+            gateway_requests_per_minute: 3000,
             gateway_bytes_per_minute: 512 * 1024 * 1024,
         }
     }
