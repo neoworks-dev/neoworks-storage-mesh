@@ -46,6 +46,12 @@ pub struct CoordinatorSettings {
     /// on a down node are rebuilt. A node that is only rebooting comes back
     /// within it, and nothing is rebuilt for nothing.
     pub repair_delay: Duration,
+    /// How much the repair pool may owe, as the span of everything the
+    /// coordinator holds for nodes that is paid out within it. A repair pays
+    /// its node for the rest of the lease at once, while the pool only fills
+    /// as the failed node's value comes due. At the limit, only chunks with
+    /// no spare piece left are repaired, until the debt is paid back.
+    pub repair_debt_span: Duration,
     /// All coordinators, when there are several: this one keeps only the
     /// chunks it is one of the two keepers of among them
     /// (`mesh_core::chunk_registry::chunk_keepers`), and repairs those it is
@@ -81,7 +87,8 @@ impl Default for CoordinatorSettings {
     /// days; records at most ten minutes off; 40 allowance tokens per account
     /// and month, and no own nodes; earnings paid out and nodes audited every
     /// hour; chunks looked over every five minutes, with an hour's wait while
-    /// a spare is left, and every chunk kept; no tables to locate nodes in;
+    /// a spare is left, a repair debt of up to a day of what is held, and
+    /// every chunk kept; no tables to locate nodes in;
     /// warnings a week into the month and three days before the end, looked
     /// for every hour.
     fn default() -> Self {
@@ -99,6 +106,7 @@ impl Default for CoordinatorSettings {
             earnings_interval: Duration::from_secs(60 * 60),
             repair_interval: Duration::from_secs(5 * 60),
             repair_delay: Duration::from_secs(60 * 60),
+            repair_debt_span: Duration::from_secs(24 * 60 * 60),
             coordinators: None,
             audit_interval: Duration::from_secs(60 * 60),
             city_csv: None,

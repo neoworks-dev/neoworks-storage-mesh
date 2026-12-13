@@ -27,6 +27,13 @@
 //! holds what the failed node no longer earns ([`crate::earnings`]). That
 //! value was paid for exactly the pieces the node held, so the owner pays
 //! nothing twice. Repair traffic itself is not charged.
+//!
+//! The new node is paid for the rest of the lease at once, but the pool only
+//! receives the failed node's value as it comes due, so the pool may go into
+//! debt. Once the debt reaches its limit
+//! ([`crate::earnings::Earnings::repair_debt_limit`]), a chunk that still
+//! has a spare piece waits until the debt is back under it, while a chunk
+//! with none is repaired regardless, since another loss would lose the data.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -114,15 +121,29 @@ impl Repairer {
             return Ok(());
         };
         let known: HashSet<NodeId> = list.nodes.iter().map(|node| node.id).collect();
+        // Held values change slowly, so one limit serves the whole round.
+        let debt_limit = self
+            .earnings
+            .repair_debt_limit(now, settings.repair_debt_span)
+            .await?;
         for chunk in self.chunks.live_chunks(now).await? {
-            self.look_over(&chunk, &list, &known, now, settings.repair_delay)
-                .await?;
+            self.look_over(
+                &chunk,
+                &list,
+                &known,
+                now,
+                settings.repair_delay,
+                debt_limit,
+            )
+            .await?;
         }
         self.chunks.forget_ended(now).await
     }
 
-    /// Repairs `chunk` when it is due and this coordinator is the keeper to
-    /// do it, and forgets it when this coordinator no longer keeps it.
+    /// Repairs `chunk` when it is due, the repair pool's debt allows it
+    /// (`debt_limit` is the most it may owe) and this coordinator is the
+    /// keeper to do it, and forgets it when this coordinator no longer keeps
+    /// it.
     async fn look_over(
         &self,
         chunk: &BookedChunk,
@@ -130,6 +151,7 @@ impl Repairer {
         known: &HashSet<NodeId>,
         now: u64,
         delay: Duration,
+        debt_limit: u64,
     ) -> rusqlite::Result<()> {
         let keeping = self.keeping(&chunk.id);
         // Clients register the chunk with its new keepers at their next
@@ -139,6 +161,12 @@ impl Repairer {
         }
         let lost = self.lost_pieces(chunk, known).await?;
         if !is_due(chunk, &lost, now, delay) {
+            return Ok(());
+        }
+        // Read again for every chunk, since each repair before this one may
+        // have added to the debt.
+        let debt = self.earnings.repair_debt().await?;
+        if waits_for_debt(chunk, &lost, debt, debt_limit) {
             return Ok(());
         }
         let repairs_now = match keeping {
@@ -429,12 +457,9 @@ impl Repairer {
             return Ok(false);
         }
         let value = count * MICROTOKENS_PER_TOKEN;
-        let taken = self.earnings.take_from_repair_pool(value).await?;
-        // Data comes first: a repair the pool can't cover yet is still made,
-        // and the coordinator carries the difference.
-        if taken < value {
-            eprintln!("repair: the repair pool covered {taken} of {value} millionths");
-        }
+        // The pool may go below zero; `look_over` holds back repairs that
+        // could wait while the debt is at its limit.
+        self.earnings.take_from_repair_pool(value).await?;
         Ok(true)
     }
 
@@ -467,6 +492,18 @@ fn is_due(chunk: &BookedChunk, lost: &[LostPiece], now: u64, delay: Duration) ->
     }
     let first_down = lost.iter().map(|piece| piece.since).min().unwrap_or(now);
     lost.len() == parity || now >= first_down + delay.as_secs()
+}
+
+/// Whether a repair of `chunk`, with `lost` pieces, has to wait because the
+/// repair pool owes `debt` and may owe at most `limit`. Only a chunk with a
+/// spare piece left waits: one more loss would lose the data of a chunk
+/// without, so it is repaired whatever the debt.
+///
+/// A pool that owes nothing never makes a chunk wait, so a coordinator that
+/// holds nothing yet (a limit of 0) still repairs onto nodes that are free.
+fn waits_for_debt(chunk: &BookedChunk, lost: &[LostPiece], debt: u64, limit: u64) -> bool {
+    let has_spare_left = lost.len() < chunk.layout.parity();
+    has_spare_left && debt > 0 && debt >= limit
 }
 
 /// The nodes of `chunk` that hold pieces not in `lost`, and those that hold
@@ -547,5 +584,27 @@ mod tests {
 
         assert!(!is_due(&chunk, &[], 10_000, HOUR));
         assert!(!is_due(&chunk, &lost_at(&[0, 0, 0]), 10_000, HOUR));
+    }
+
+    #[test]
+    fn a_chunk_with_a_spare_waits_while_the_debt_is_at_its_limit() {
+        let chunk = chunk_of(4, 2);
+        let lost = lost_at(&[1_000]);
+
+        assert!(!waits_for_debt(&chunk, &lost, 499, 500));
+        assert!(waits_for_debt(&chunk, &lost, 500, 500));
+        assert!(waits_for_debt(&chunk, &lost, 900, 500));
+    }
+
+    #[test]
+    fn a_chunk_without_a_spare_is_repaired_whatever_the_debt() {
+        let chunk = chunk_of(4, 2);
+
+        assert!(!waits_for_debt(&chunk, &lost_at(&[1_000, 1_000]), 900, 500));
+    }
+
+    #[test]
+    fn a_pool_that_owes_nothing_makes_no_chunk_wait() {
+        assert!(!waits_for_debt(&chunk_of(4, 2), &lost_at(&[1_000]), 0, 0));
     }
 }

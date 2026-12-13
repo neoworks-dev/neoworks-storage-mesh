@@ -9,7 +9,11 @@
 //!   it is less than a whole token or the node names no operator.
 //! - `operator`: the account each node's earnings go to.
 //! - `repair_pool`: what nodes that were down did not earn, which pays for
-//!   repairing what they held.
+//!   repairing what they held. A repair pays the new node for the rest of
+//!   the lease at once, while the pool only fills as the failed node's value
+//!   comes due, so the pool may go below zero. That debt is paid off by what
+//!   comes into the pool next, and repairs that could still wait stop while
+//!   it is at its limit ([`Earnings::repair_debt_limit`]).
 //!
 //! [`Earnings::settle`] moves what came due since the last time either to
 //! the node or to the repair pool, depending on whether the node was up and
@@ -19,6 +23,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mesh_core::NodeId;
 use mesh_core::sign_in::normalize_email;
@@ -264,28 +269,66 @@ impl Earnings {
         Ok(())
     }
 
-    /// Takes up to `micro` millionths of a token out of the repair pool, to
-    /// pay a node that took a rebuilt piece, and returns what it took: all of
-    /// it, or what the pool held when that was less.
-    pub async fn take_from_repair_pool(&self, micro: u64) -> rusqlite::Result<u64> {
-        // The lock is held from reading the pool to taking from it, so two
-        // repairs never take the same share.
+    /// Takes `micro` millionths of a token out of the repair pool, to pay a
+    /// node that took a rebuilt piece. The pool goes below zero when it holds
+    /// less; the caller checks [`Earnings::repair_debt`] against the limit
+    /// before it starts a repair that could wait.
+    pub async fn take_from_repair_pool(&self, micro: u64) -> rusqlite::Result<()> {
         let connection = self.connection.lock().await;
-        let held: u64 =
+        connection.execute(
+            "UPDATE repair_pool SET micro = micro - ?1 WHERE id = 1",
+            params![micro],
+        )?;
+        Ok(())
+    }
+
+    /// How far below zero the repair pool is, in millionths of a token; 0
+    /// while it holds something.
+    pub async fn repair_debt(&self) -> rusqlite::Result<u64> {
+        let connection = self.connection.lock().await;
+        let pool: i64 =
             connection.query_row("SELECT micro FROM repair_pool WHERE id = 1", [], |row| {
                 row.get(0)
             })?;
-        let taken = held.min(micro);
-        connection.execute(
-            "UPDATE repair_pool SET micro = micro - ?1 WHERE id = 1",
-            params![taken],
-        )?;
-        Ok(taken)
+        if pool < 0 {
+            return Ok(pool.unsigned_abs());
+        }
+        Ok(0)
     }
 
-    /// What the repair pool holds, in millionths of a token.
+    /// The most the repair pool may owe before repairs that could wait stop:
+    /// what all held values pay out over the `span` after `now`, in
+    /// millionths of a token.
+    ///
+    /// Every token paid out of debt was never bought, so the debt has to stay
+    /// small against all that is held. A day of it still covers a large node
+    /// failing at once, and the failed node's own value pays the debt back
+    /// as it comes due.
+    pub async fn repair_debt_limit(&self, now: u64, span: Duration) -> rusqlite::Result<u64> {
+        let connection = self.connection.lock().await;
+        let mut statement = connection.prepare("SELECT total_micro, start, end_ FROM held")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, u64>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })?;
+        let later = now.saturating_add(span.as_secs());
+        let mut limit: u64 = 0;
+        for row in rows {
+            let (total, start, end) = row?;
+            let paid_out =
+                due_by(total, start, end, later).saturating_sub(due_by(total, start, end, now));
+            limit = limit.saturating_add(paid_out);
+        }
+        Ok(limit)
+    }
+
+    /// What the repair pool holds, in millionths of a token; negative while
+    /// it is in debt.
     #[cfg(test)]
-    pub async fn repair_pool(&self) -> rusqlite::Result<u64> {
+    pub async fn repair_pool(&self) -> rusqlite::Result<i64> {
         let connection = self.connection.lock().await;
         connection
             .query_row("SELECT micro FROM repair_pool WHERE id = 1", [], |row| {
@@ -443,7 +486,7 @@ mod tests {
     /// What a node that was up throughout earned of 1,000 millionths held for
     /// it, and what went to the repair pool, when it passed `passed` audits
     /// and failed `failed`.
-    async fn earned_with_audits(passed: usize, failed: usize) -> (u64, u64) {
+    async fn earned_with_audits(passed: usize, failed: usize) -> (u64, i64) {
         let directory = tempfile::tempdir().unwrap();
         let earnings = Earnings::open(directory.path()).unwrap();
         let registry = Registry::open(directory.path()).unwrap();
@@ -481,14 +524,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repairs_take_no_more_than_the_pool_holds() {
+    async fn a_repair_may_take_more_than_the_pool_holds() {
         let (_directory, earnings) = earnings();
         earnings.hold(&node(1), 1_000, 0, 100).await.unwrap();
         earnings.settle(100, &HashSet::new()).await.unwrap();
 
-        assert_eq!(earnings.take_from_repair_pool(600).await.unwrap(), 600);
-        assert_eq!(earnings.take_from_repair_pool(600).await.unwrap(), 400);
-        assert_eq!(earnings.repair_pool().await.unwrap(), 0);
+        earnings.take_from_repair_pool(600).await.unwrap();
+        assert_eq!(earnings.repair_debt().await.unwrap(), 0);
+        earnings.take_from_repair_pool(600).await.unwrap();
+
+        assert_eq!(earnings.repair_pool().await.unwrap(), -200);
+        assert_eq!(earnings.repair_debt().await.unwrap(), 200);
+    }
+
+    #[tokio::test]
+    async fn value_that_comes_due_for_down_nodes_pays_the_debt_first() {
+        let (_directory, earnings) = earnings();
+        earnings.hold(&node(1), 1_000, 0, 100).await.unwrap();
+        earnings.take_from_repair_pool(300).await.unwrap();
+
+        // 250 comes due, which only brings the pool from -300 to -50.
+        earnings.settle(25, &HashSet::new()).await.unwrap();
+        assert_eq!(earnings.repair_debt().await.unwrap(), 50);
+
+        // 100 more comes due: the debt is gone and 50 is left over.
+        earnings.settle(35, &HashSet::new()).await.unwrap();
+        assert_eq!(earnings.repair_debt().await.unwrap(), 0);
+        assert_eq!(earnings.repair_pool().await.unwrap(), 50);
+    }
+
+    #[tokio::test]
+    async fn the_debt_limit_is_what_everything_held_pays_out_in_the_span() {
+        let (_directory, earnings) = earnings();
+        let span = Duration::from_secs(10);
+        // 1,000 over 100 seconds pays 100 in 10 seconds; 600 over 30 seconds
+        // pays 200 in 10 seconds, but only 100 at second 25, when 5 are left.
+        earnings.hold(&node(1), 1_000, 0, 100).await.unwrap();
+        earnings.hold(&node(2), 600, 0, 30).await.unwrap();
+
+        assert_eq!(earnings.repair_debt_limit(0, span).await.unwrap(), 300);
+        assert_eq!(earnings.repair_debt_limit(25, span).await.unwrap(), 200);
+        assert_eq!(earnings.repair_debt_limit(200, span).await.unwrap(), 0);
     }
 
     #[tokio::test]
