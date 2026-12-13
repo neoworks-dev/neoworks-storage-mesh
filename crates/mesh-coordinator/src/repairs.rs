@@ -13,7 +13,9 @@
 //! what the other moved. The first keeper then repairs; the second only
 //! once the first has failed to answer for the repair delay, or says it
 //! doesn't keep the chunk, so a coordinator going offline leaves its chunks
-//! repaired by the other.
+//! repaired by the other. An answer only counts when the other keeper signed
+//! it, recently, with its key on the coordinator list; anything else is no
+//! answer.
 //!
 //! Repair works on sealed bytes only: it fetches as many pieces as the chunk
 //! has data pieces, rebuilds the sealed chunk, cuts it again, and stores each
@@ -115,8 +117,7 @@ impl Repairer {
         };
         let known: HashSet<NodeId> = list.nodes.iter().map(|node| node.id).collect();
         for chunk in self.chunks.live_chunks(now).await? {
-            self.look_over(&chunk, &list, &known, now, settings.repair_delay)
-                .await?;
+            self.look_over(&chunk, &list, &known, now, settings).await?;
         }
         self.chunks.forget_ended(now).await
     }
@@ -129,8 +130,10 @@ impl Repairer {
         list: &NodeList,
         known: &HashSet<NodeId>,
         now: u64,
-        delay: Duration,
+        settings: &CoordinatorSettings,
     ) -> rusqlite::Result<()> {
+        let delay = settings.repair_delay;
+        let max_age = settings.max_record_age;
         let keeping = self.keeping(&chunk.id);
         // Clients register the chunk with its new keepers at their next
         // renewal, so the old keeper lets it go.
@@ -146,14 +149,16 @@ impl Repairer {
             // The second may have repaired while this one was away; taking
             // in its moves first keeps both from rebuilding the same piece.
             Keeping::First { other } => !matches!(
-                self.hear_from(other, chunk, known, now).await?,
+                self.hear_from(other, chunk, known, now, max_age).await?,
                 Heard::Moved
             ),
-            Keeping::Second { other } => match self.hear_from(other, chunk, known, now).await? {
-                Heard::NotKept => true,
-                Heard::Unreachable { since } => now >= since + delay.as_secs(),
-                Heard::Moved | Heard::Answered => false,
-            },
+            Keeping::Second { other } => {
+                match self.hear_from(other, chunk, known, now, max_age).await? {
+                    Heard::NotKept => true,
+                    Heard::Unreachable { since } => now >= since + delay.as_secs(),
+                    Heard::Moved | Heard::Answered => false,
+                }
+            }
         };
         if !repairs_now {
             return Ok(());
@@ -181,27 +186,45 @@ impl Repairer {
     /// Asks `other`, the chunk's other keeper, where the pieces of `chunk`
     /// are, takes in the pieces it moved off nodes this coordinator counts
     /// as lost, and notes whether it answered at `now`.
+    ///
+    /// Only a location answer signed with `other`'s key on the coordinator
+    /// list, for this chunk and at most `max_age` old, counts as an answer.
+    /// The URL alone proves nothing, and without the check anyone answering
+    /// there would keep this coordinator from ever repairing, as would a
+    /// recorded answer of the real one played back after it went offline.
+    /// Whether the chunk is kept at all is a plain `404`, which nothing signs.
     async fn hear_from(
         &self,
         other: &ListedCoordinator,
         chunk: &BookedChunk,
         known: &HashSet<NodeId>,
         now: u64,
+        max_age: Duration,
     ) -> rusqlite::Result<Heard> {
-        let answer = locations_at(&self.client, &other.url, &chunk.id).await;
-        let Ok(locations) = answer else {
-            let mut unreachable = self.unreachable_since.lock().await;
-            let since = *unreachable.entry(other.key.0).or_insert(now);
-            return Ok(Heard::Unreachable { since });
+        let Ok(answer) = locations_at(&self.client, other, &chunk.id).await else {
+            return Ok(self.note_unreachable(other, now).await);
         };
+        if let Some(locations) = &answer {
+            if !is_recent(locations.signed_at, now, max_age) {
+                return Ok(self.note_unreachable(other, now).await);
+            }
+        }
         self.unreachable_since.lock().await.remove(&other.key.0);
-        let Some(locations) = locations else {
+        let Some(locations) = answer else {
             return Ok(Heard::NotKept);
         };
         if self.take_moves(chunk, &locations, known).await? {
             return Ok(Heard::Moved);
         }
         Ok(Heard::Answered)
+    }
+
+    /// Notes that `other` has not answered since `now` unless it already had
+    /// not, and says so.
+    async fn note_unreachable(&self, other: &ListedCoordinator, now: u64) -> Heard {
+        let mut unreachable = self.unreachable_since.lock().await;
+        let since = *unreachable.entry(other.key.0).or_insert(now);
+        Heard::Unreachable { since }
     }
 
     /// Moves each piece of `chunk` that is on a lost node to where
@@ -457,6 +480,13 @@ fn needs_a_tab(status: StatusCode) -> bool {
     status == StatusCode::PAYMENT_REQUIRED || status == StatusCode::INSUFFICIENT_STORAGE
 }
 
+/// Whether an answer signed at `signed_at` is recent at `now`: at most
+/// `max_age` old, and not dated ahead by more than that either, which would
+/// keep it counting for longer.
+fn is_recent(signed_at: u64, now: u64, max_age: Duration) -> bool {
+    now.abs_diff(signed_at) <= max_age.as_secs()
+}
+
 /// Whether `chunk`, with `lost` pieces, is due for repair at `now`: at once
 /// when it has no spare piece left, after `delay` otherwise. A chunk that
 /// lost more than it can is beyond repair.
@@ -539,6 +569,18 @@ mod tests {
             1_000,
             HOUR
         ));
+    }
+
+    #[test]
+    fn an_answer_counts_only_while_it_is_recent() {
+        let ten_minutes = Duration::from_secs(600);
+
+        assert!(is_recent(10_000, 10_000, ten_minutes));
+        assert!(is_recent(10_000, 10_600, ten_minutes));
+        assert!(!is_recent(10_000, 10_601, ten_minutes));
+        // A clock a little ahead is allowed for, one far ahead is not.
+        assert!(is_recent(10_600, 10_000, ten_minutes));
+        assert!(!is_recent(10_601, 10_000, ten_minutes));
     }
 
     #[test]

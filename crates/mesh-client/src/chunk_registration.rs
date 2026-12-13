@@ -4,7 +4,8 @@
 //!
 //! Each chunk is kept by two coordinators on the coordinator list, and the
 //! list says where each is reached, so every registration and lookup goes
-//! to both keepers of that chunk; either may be offline.
+//! to both keepers of that chunk; either may be offline. A lookup is only
+//! believed when the keeper signed it with the key the list gives for it.
 //!
 //! A registration names piece ids and nodes, never keys. It carries a secret
 //! derived from the chunk's key, so only the owner can change a chunk's
@@ -14,10 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mesh_core::chunk_registry::{
     CHUNK_LOCATIONS_ROUTE, CHUNKS_ROUTE, ChunkLocations, ChunkRegistration, LocateChunks,
-    LocateChunksResponse, MAX_CHUNKS_PER_REQUEST, RegisterChunks, RegisterChunksResponse,
-    RegisteredPiece, chunk_id, chunk_keepers, chunk_path,
+    LocateChunksResponse, LocationsError, MAX_CHUNKS_PER_REQUEST, RegisterChunks,
+    RegisterChunksResponse, RegisteredPiece, check_locations, chunk_id, chunk_keepers, chunk_path,
 };
-use mesh_core::node_list::CoordinatorList;
+use mesh_core::node_list::{CoordinatorList, ListedCoordinator};
+use mesh_core::signed::Signed;
 use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
 
@@ -33,6 +35,8 @@ pub enum RegisterError {
     Refused(StatusCode),
     #[error("the coordinator answered in a form this client does not understand")]
     UnexpectedAnswer,
+    #[error("the answer is not the listed coordinator's: {0}")]
+    NotTheCoordinators(#[from] LocationsError),
 }
 
 /// What the coordinator needs to repair `chunk` until `expires_at`.
@@ -188,8 +192,12 @@ pub async fn take_new_locations(
 /// Only pieces whose id matches are moved: a coordinator can tell the client
 /// where to look, but never swap a piece for another. When both keepers
 /// moved a piece, the first keeper's word counts, since it is the one that
-/// repairs while it is up. A keeper that can't be reached is skipped while
-/// the other answers.
+/// repairs while it is up. A keeper that can't be reached, or whose answer
+/// is not signed by its listed key, is skipped while the other answers.
+///
+/// The signed time of an answer is not checked here: a device's clock may be
+/// off, and an old answer can only point a piece at a node it used to be on,
+/// which the next read or repair finds out.
 pub async fn take_all_new_locations(
     client: &NodeClient,
     coordinators: &CoordinatorList,
@@ -227,21 +235,27 @@ async fn ask_keepers(
     chunk_ids: &[[u8; 32]],
 ) -> Result<BTreeMap<[u8; 32], Vec<ChunkLocations>>, RegisterError> {
     let distinct_ids: BTreeSet<[u8; 32]> = chunk_ids.iter().copied().collect();
-    // The ids each coordinator is asked about.
-    let mut asked_at: BTreeMap<&str, Vec<[u8; 32]>> = BTreeMap::new();
+    // The ids each coordinator is asked about, by its key: the key, not the
+    // URL, is what its answers are checked against.
+    let mut asked_at: BTreeMap<[u8; 32], (&ListedCoordinator, Vec<[u8; 32]>)> = BTreeMap::new();
     for id in &distinct_ids {
         for keeper in chunk_keepers(id, coordinators) {
-            asked_at.entry(&keeper.url).or_default().push(*id);
+            let (_, ids) = asked_at
+                .entry(keeper.key.0)
+                .or_insert_with(|| (keeper, Vec::new()));
+            ids.push(*id);
         }
     }
-    let mut said: BTreeMap<(&str, [u8; 32]), ChunkLocations> = BTreeMap::new();
+    let mut said: BTreeMap<([u8; 32], [u8; 32]), ChunkLocations> = BTreeMap::new();
     let mut answered: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut last_error = None;
-    for (url, ids) in asked_at {
-        match locations_of_many_at(client, url, &ids).await {
+    for (key, (keeper, ids)) in asked_at {
+        // An answer that is not the keeper's counts as no answer, so
+        // whoever answers at a keeper's URL cannot move pieces.
+        match locations_of_many_at(client, keeper, &ids).await {
             Ok(locations) => {
                 answered.extend(&ids);
-                said.extend(known_locations(url, &ids, locations));
+                said.extend(known_locations(key, &ids, locations));
             }
             Err(error) => last_error = Some(error),
         }
@@ -255,23 +269,24 @@ async fn ask_keepers(
     for id in distinct_ids {
         let in_keeper_order = chunk_keepers(&id, coordinators)
             .into_iter()
-            .filter_map(|keeper| said.remove(&(keeper.url.as_str(), id)))
+            .filter_map(|keeper| said.remove(&(keeper.key.0, id)))
             .collect();
         reports.insert(id, in_keeper_order);
     }
     Ok(reports)
 }
 
-/// The chunks among `ids` that the coordinator at `url` keeps, with where it
-/// says they are; `locations` has its answer for each of `ids`, in order.
-fn known_locations<'url>(
-    url: &'url str,
+/// The chunks among `ids` that the coordinator with the key `key` keeps,
+/// with where it says they are; `locations` has its answer for each of
+/// `ids`, in order.
+fn known_locations(
+    key: [u8; 32],
     ids: &[[u8; 32]],
     locations: Vec<Option<ChunkLocations>>,
-) -> impl Iterator<Item = ((&'url str, [u8; 32]), ChunkLocations)> {
+) -> impl Iterator<Item = (([u8; 32], [u8; 32]), ChunkLocations)> {
     ids.iter()
         .zip(locations)
-        .filter_map(move |(id, locations)| Some(((url, *id), locations?)))
+        .filter_map(move |(id, locations)| Some(((key, *id), locations?)))
 }
 
 /// Moves each piece of `chunk` to where the first of `reports` that moved
@@ -291,14 +306,15 @@ fn take_moves(chunk: &mut ChunkRecord, reports: &[ChunkLocations]) -> usize {
     moved
 }
 
-/// Where the coordinator at `url` says the pieces of the chunk `id` are, or
-/// `None` when it doesn't keep the chunk.
+/// Where `keeper` says the pieces of the chunk `id` are, or `None` when it
+/// doesn't keep the chunk. An answer that is unsigned, or not signed by the
+/// key the list gives for `keeper`, is an error, as if it had not answered.
 pub async fn locations_at(
     client: &NodeClient,
-    url: &str,
+    keeper: &ListedCoordinator,
     id: &[u8; 32],
 ) -> Result<Option<ChunkLocations>, RegisterError> {
-    let url = format!("{}{}", url.trim_end_matches('/'), chunk_path(id));
+    let url = format!("{}{}", keeper.url.trim_end_matches('/'), chunk_path(id));
     let response = client.http().get(url).send().await?;
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -306,20 +322,25 @@ pub async fn locations_at(
     if !response.status().is_success() {
         return Err(RegisterError::Refused(response.status()));
     }
-    let locations = serde_json::from_slice(&response.bytes().await?)
+    let answer: Signed<ChunkLocations> = serde_json::from_slice(&response.bytes().await?)
         .map_err(|_| RegisterError::UnexpectedAnswer)?;
-    Ok(Some(locations))
+    check_locations(&answer, &keeper.key, id)?;
+    Ok(Some(answer.body))
 }
 
-/// Where the coordinator at `url` says the pieces of each of `ids` are, in
-/// order, `None` for those it doesn't keep. Asks in as many requests as the
-/// cap per request takes.
+/// Where `keeper` says the pieces of each of `ids` are, in order, `None` for
+/// those it doesn't keep. Asks in as many requests as the cap per request
+/// takes. As with [`locations_at`], one answer that is unsigned, or not
+/// signed by the key the list gives for `keeper`, is an error for them all.
 pub async fn locations_of_many_at(
     client: &NodeClient,
-    url: &str,
+    keeper: &ListedCoordinator,
     ids: &[[u8; 32]],
 ) -> Result<Vec<Option<ChunkLocations>>, RegisterError> {
-    let url = format!("{}{CHUNK_LOCATIONS_ROUTE}", url.trim_end_matches('/'));
+    let url = format!(
+        "{}{CHUNK_LOCATIONS_ROUTE}",
+        keeper.url.trim_end_matches('/')
+    );
     let mut locations = Vec::with_capacity(ids.len());
     for batch in ids.chunks(MAX_CHUNKS_PER_REQUEST) {
         let request = LocateChunks {
@@ -343,7 +364,14 @@ pub async fn locations_of_many_at(
         // the rest.
         let mut answered = answer.locations;
         answered.resize_with(batch.len(), || None);
-        locations.extend(answered);
+        for (id, location) in batch.iter().zip(answered) {
+            let Some(signed) = location else {
+                locations.push(None);
+                continue;
+            };
+            check_locations(&signed, &keeper.key, id)?;
+            locations.push(Some(signed.body));
+        }
     }
     Ok(locations)
 }

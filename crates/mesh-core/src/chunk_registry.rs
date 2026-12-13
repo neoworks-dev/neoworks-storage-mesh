@@ -29,11 +29,19 @@
 //!   chunks at once, as a [`LocateChunksResponse`]. Pulling an account's
 //!   index asks about every chunk of every file, which would take a request
 //!   each otherwise.
+//!
+//! Both answer with [`ChunkLocations`] signed by the coordinator's key, and
+//! whoever asks checks it with [`check_locations`] against the key the
+//! coordinator list gives for that URL. The URL alone proves nothing: a
+//! lapsed domain is answered by whoever registers it next, and the second
+//! keeper, which repairs only while the first doesn't answer, would otherwise
+//! wait forever on an impostor.
 
 use serde::{Deserialize, Serialize};
 
 use crate::layout::Layout;
-use crate::node_list::{CoordinatorList, ListedCoordinator};
+use crate::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
+use crate::signed::{SignatureError, Signed, SignedBody};
 use crate::{NodeId, PieceId};
 
 /// The route chunks are registered at.
@@ -138,10 +146,58 @@ pub struct RegisterChunksResponse {
     pub accepted: Vec<bool>,
 }
 
-/// Where a registered chunk's pieces are now.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a registered chunk's pieces are now, the body a keeper signs with
+/// its coordinator key when it answers.
+///
+/// The signature covers the chunk, so an answer made for one chunk is no
+/// answer for another, and the time, so a recorded answer stops counting
+/// once it is old.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkLocations {
+    /// The chunk ([`chunk_id`]) this is the answer for.
+    #[serde(with = "hex")]
+    pub chunk: [u8; 32],
+    /// When the coordinator answered, in Unix seconds.
+    pub signed_at: u64,
     pub pieces: Vec<RegisteredPiece>,
+}
+
+impl SignedBody for ChunkLocations {
+    const CONTEXT: &'static str = "neoworks-mesh chunk locations v1";
+}
+
+/// An answer about a chunk's locations that is not the listed keeper's.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LocationsError {
+    #[error("the answer is signed by a key other than the keeper's")]
+    NotTheKeeper,
+    #[error("the keeper's signature does not hold: {0}")]
+    BadSignature(#[from] SignatureError),
+    #[error("the answer is for another chunk")]
+    WrongChunk,
+}
+
+/// Checks that `answer` is what the coordinator with the key `keeper` said
+/// about the chunk `chunk`. Whoever answers at the keeper's URL can say
+/// anything, but only the keeper's key signs, and the listed key is what
+/// makes the signer the keeper.
+///
+/// How old the answer may be is for the caller to judge from
+/// [`ChunkLocations::signed_at`]: coordinators have clocks they can trust
+/// and devices may not.
+pub fn check_locations(
+    answer: &Signed<ChunkLocations>,
+    keeper: &CoordinatorKey,
+    chunk: &[u8; 32],
+) -> Result<(), LocationsError> {
+    if answer.signer != keeper.0 {
+        return Err(LocationsError::NotTheKeeper);
+    }
+    answer.verify()?;
+    if answer.body.chunk != *chunk {
+        return Err(LocationsError::WrongChunk);
+    }
+    Ok(())
 }
 
 /// The chunks whose locations are asked.
@@ -152,17 +208,17 @@ pub struct LocateChunks {
     pub chunks: Vec<String>,
 }
 
-/// For each chunk asked, in order, where its pieces are now, or `None` when
-/// the coordinator doesn't keep it.
+/// For each chunk asked, in order, where its pieces are now, signed by the
+/// coordinator, or `None` when the coordinator doesn't keep it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LocateChunksResponse {
-    pub locations: Vec<Option<ChunkLocations>>,
+    pub locations: Vec<Option<Signed<ChunkLocations>>>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node_list::CoordinatorKey;
+    use crate::signed::SigningKey;
 
     fn list_of(count: u8) -> CoordinatorList {
         CoordinatorList {
@@ -250,6 +306,78 @@ mod tests {
         }
         assert_eq!(keepers(&ids()[0], &list_of(1)).len(), 1);
         assert!(keepers(&ids()[0], &list_of(0)).is_empty());
+    }
+
+    fn keeper_key() -> SigningKey {
+        SigningKey::from_bytes(&[7; 32])
+    }
+
+    fn listed(key: &SigningKey) -> CoordinatorKey {
+        CoordinatorKey(key.verifying_key().to_bytes())
+    }
+
+    fn answer_for(chunk: [u8; 32], key: &SigningKey) -> Signed<ChunkLocations> {
+        let body = ChunkLocations {
+            chunk,
+            signed_at: 1_000,
+            pieces: vec![RegisteredPiece {
+                id: PieceId::of(b"one"),
+                node: NodeId::of(&[1; 32]),
+            }],
+        };
+        Signed::sign(key, body)
+    }
+
+    #[test]
+    fn an_answer_signed_by_the_listed_keeper_for_the_chunk_asked_holds() {
+        let answer = answer_for([1; 32], &keeper_key());
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert_eq!(checked, Ok(()));
+    }
+
+    #[test]
+    fn an_answer_signed_by_another_key_is_not_the_keepers() {
+        let stranger = SigningKey::from_bytes(&[8; 32]);
+        let answer = answer_for([1; 32], &stranger);
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert_eq!(checked, Err(LocationsError::NotTheKeeper));
+    }
+
+    #[test]
+    fn an_answer_with_the_keepers_name_but_not_its_signature_does_not_hold() {
+        let stranger = SigningKey::from_bytes(&[8; 32]);
+        let mut answer = answer_for([1; 32], &stranger);
+        answer.signer = listed(&keeper_key()).0;
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert_eq!(
+            checked,
+            Err(LocationsError::BadSignature(SignatureError::BadSignature))
+        );
+    }
+
+    #[test]
+    fn an_answer_changed_after_signing_does_not_hold() {
+        let mut answer = answer_for([1; 32], &keeper_key());
+        answer.body.pieces[0].node = NodeId::of(&[2; 32]);
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[1; 32]);
+
+        assert!(matches!(checked, Err(LocationsError::BadSignature(_))));
+    }
+
+    #[test]
+    fn an_answer_for_one_chunk_is_no_answer_for_another() {
+        let answer = answer_for([1; 32], &keeper_key());
+
+        let checked = check_locations(&answer, &listed(&keeper_key()), &[2; 32]);
+
+        assert_eq!(checked, Err(LocationsError::WrongChunk));
     }
 
     #[test]
