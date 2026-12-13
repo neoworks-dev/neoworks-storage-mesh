@@ -7,12 +7,14 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Args;
 use mesh_client::account::Account;
 use mesh_client::index::{Index, Session, unix_now};
 use mesh_client::sign_in_bundle::{BUNDLE_KDF, BundlePlace, open_bundle, store_bundle};
+use mesh_client::tab_payer::TabPayer;
 use mesh_client::tab_renewal::NodePrices;
 use mesh_client::tokens::get_tokens;
 use mesh_client::{NodeClient, NodeList, upload};
@@ -158,6 +160,9 @@ pub async fn store(
     let list = load_node_list(client, &arguments.nodes).await?;
     let coordinators = read_coordinator_list(&arguments.nodes)?;
     let lease = days_to_duration(arguments.days);
+    let mut index = read_index(&arguments.index)?;
+    let started = unix_now();
+    let client = &paying_client(client, &index, &list, arguments).await?;
     let session = Session {
         client,
         list: &list,
@@ -166,7 +171,6 @@ pub async fn store(
         lease,
         coordinators: coordinators.as_ref(),
     };
-    let mut index = read_index(&arguments.index)?;
     index.pull(&session).await?;
     // An earlier version under the same name lends its chunks, so only what
     // changed is uploaded.
@@ -178,8 +182,14 @@ pub async fn store(
     let reader = tokio::fs::File::open(file)
         .await
         .with_context(|| format!("opening {}", file.display()))?;
-    let renew_by = unix_now() + lease.as_secs();
     let manifest = upload(client, &list, &account.dedup_key(), reader, lease, &earlier).await?;
+    // Pieces stored against a tab end with it, a month after it was opened,
+    // whatever `--days` says. Counted from before the first tab was opened.
+    let lasts = match client.payer() {
+        Some(payer) => payer.lasts(lease).await,
+        None => lease,
+    };
+    let renew_by = started + lasts.as_secs();
     index.add_file(&session, &name, &manifest, renew_by).await?;
     write_index(&arguments.index, &index)?;
     println!(
@@ -223,6 +233,20 @@ pub async fn renew_all(client: &NodeClient, arguments: &AccountArguments) -> any
     let account = read_account(&arguments.account)?;
     let list = load_node_list(client, &arguments.nodes).await?;
     let coordinators = read_coordinator_list(&arguments.nodes)?;
+    let mut index = read_index(&arguments.index)?;
+    // With a coordinator, nodes that require tokens are paid at its prices;
+    // with a node list file there are no prices, and such nodes are left out.
+    let prices = match coordinator_of(&arguments.nodes)? {
+        Some((coordinator, coordinators)) => {
+            Some(NodePrices::fetch(client, coordinator, &coordinators).await?)
+        }
+        None => None,
+    };
+    // The index's own commits go to nodes that may hold no tab yet either.
+    let client = &match &prices {
+        Some(prices) => with_payer(client, &index, &list, prices)?,
+        None => client.clone(),
+    };
     let session = Session {
         client,
         list: &list,
@@ -231,14 +255,8 @@ pub async fn renew_all(client: &NodeClient, arguments: &AccountArguments) -> any
         lease: days_to_duration(arguments.days),
         coordinators: coordinators.as_ref(),
     };
-    let mut index = read_index(&arguments.index)?;
-    // With a coordinator, nodes that require tokens are paid at its prices;
-    // with a node list file there are no prices, and such nodes are left out.
-    let renewal = match coordinator_of(&arguments.nodes)? {
-        Some((coordinator, coordinators)) => {
-            let prices = NodePrices::fetch(client, coordinator, &coordinators).await?;
-            index.renew_through_tabs(&session, &prices).await?
-        }
+    let renewal = match &prices {
+        Some(prices) => index.renew_through_tabs(&session, prices).await?,
         None => index.renew(&session).await?,
     };
     write_index(&arguments.index, &index)?;
@@ -283,6 +301,8 @@ pub async fn take_tokens(
     .await?;
     let account = read_account(&arguments.account)?;
     let list = load_node_list(client, &arguments.nodes).await?;
+    let mut index = read_index(&arguments.index)?;
+    let client = &paying_client(client, &index, &list, arguments).await?;
     let session = Session {
         client,
         list: &list,
@@ -291,7 +311,6 @@ pub async fn take_tokens(
         lease: days_to_duration(arguments.days),
         coordinators: Some(&coordinators),
     };
-    let mut index = read_index(&arguments.index)?;
     index.pull(&session).await?;
     index.add_tokens(&session, &tokens).await?;
     write_index(&arguments.index, &index)?;
@@ -310,6 +329,8 @@ async fn pulled_index(
 ) -> anyhow::Result<Index> {
     let account = read_account(&arguments.account)?;
     let coordinators = read_coordinator_list(&arguments.nodes)?;
+    let mut index = read_index(&arguments.index)?;
+    let client = &paying_client(client, &index, list, arguments).await?;
     let session = Session {
         client,
         list,
@@ -318,10 +339,47 @@ async fn pulled_index(
         lease: days_to_duration(arguments.days),
         coordinators: coordinators.as_ref(),
     };
-    let mut index = read_index(&arguments.index)?;
     index.pull(&session).await?;
     write_index(&arguments.index, &index)?;
     Ok(index)
+}
+
+/// `client`, set to open a tab on any node that requires tokens and is
+/// picked to store something, paid from the wallet in `index`.
+///
+/// Without a coordinator, or when it does not answer with prices, `client`
+/// comes back as it is, and such nodes are passed over.
+async fn paying_client(
+    client: &NodeClient,
+    index: &Index,
+    list: &NodeList,
+    arguments: &AccountArguments,
+) -> anyhow::Result<NodeClient> {
+    let Some((coordinator, coordinators)) = coordinator_of(&arguments.nodes)? else {
+        return Ok(client.clone());
+    };
+    // Prices come from the coordinator alone, so without them nothing can be
+    // paid; storing on the nodes that take no tokens goes on regardless.
+    match NodePrices::fetch(client, coordinator, &coordinators).await {
+        Ok(prices) => with_payer(client, index, list, &prices),
+        Err(error) => {
+            eprintln!(
+                "no prices from {coordinator}, so nodes that require tokens are skipped: {error}"
+            );
+            Ok(client.clone())
+        }
+    }
+}
+
+/// `client` with a payer drawing on the wallet in `index`, at `prices`.
+fn with_payer(
+    client: &NodeClient,
+    index: &Index,
+    list: &NodeList,
+    prices: &NodePrices,
+) -> anyhow::Result<NodeClient> {
+    let payer = TabPayer::new(index.wallet()?, list, prices);
+    Ok(client.paying_with(Arc::new(payer)))
 }
 
 fn file_name(path: &Path) -> anyhow::Result<String> {

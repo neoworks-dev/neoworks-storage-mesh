@@ -36,6 +36,12 @@
 //! found by a hash of the recipient's key and the week. A device that saves
 //! tells the account's other devices that way ([`change_notices`]).
 //!
+//! Nodes that require tokens take pieces only against a paid tab. A client
+//! with a [`TabPayer`](tab_payer::TabPayer) opens a tab on such a node when
+//! placement picks it, paid from the account's wallet, so nothing has to be
+//! opened beforehand ([`tab_payer`]); renewing moves the pieces into the next
+//! month's tabs ([`tab_renewal`]).
+//!
 //! A new device signs in with an email and password, which lead it to the
 //! account's secret, locked in a pointer in the mesh ([`sign_in_bundle`]).
 
@@ -65,6 +71,7 @@ mod renew;
 mod repair;
 pub mod sign_in;
 pub mod sign_in_bundle;
+pub mod tab_payer;
 pub mod tab_renewal;
 pub mod tabs;
 pub mod tokens;

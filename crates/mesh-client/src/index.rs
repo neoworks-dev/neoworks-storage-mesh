@@ -313,6 +313,11 @@ impl Index {
         session: &Session<'_>,
         tokens: &[Token],
     ) -> Result<(), IndexError> {
+        // The commit that records the tokens may be the first thing to need
+        // them, on a network where every node requires tokens.
+        if let Some(payer) = session.client.payer() {
+            payer.add_tokens(tokens.to_vec()).await;
+        }
         let changes = tokens
             .iter()
             // A token is plain integers and bytes, which always serialize.
@@ -472,14 +477,7 @@ impl Index {
             renewal.not_renewed.remove(&key);
             renewal.renewed.insert(key);
         }
-        let changes = paid
-            .used
-            .iter()
-            .map(|token| Change::Remove {
-                entry: token_entry(token),
-            })
-            .collect();
-        Ok(changes)
+        Ok(forget_tokens(&paid.used))
     }
 
     /// Brings this device's index up to date with the account's pointer,
@@ -490,6 +488,10 @@ impl Index {
     /// finds the pieces where they are now.
     pub async fn pull(&mut self, session: &Session<'_>) -> Result<(), IndexError> {
         self.collection.pull(&session.writer()).await?;
+        // Another device may have added tokens to the wallet, or spent some.
+        if let Some(payer) = session.client.payer() {
+            payer.reload(self.wallet()?.tokens().to_vec()).await;
+        }
         let mut changes = Vec::new();
         for mut file in self.files()? {
             if take_moved_pieces(session, &mut file.manifest).await? > 0 {
@@ -500,7 +502,12 @@ impl Index {
                 ));
             }
         }
-        if changes.is_empty() {
+        // Merging heads may have stored a commit, and paid for it.
+        let spent_by_merge = match session.client.payer() {
+            Some(payer) => !payer.spent().await.is_empty(),
+            None => false,
+        };
+        if changes.is_empty() && !spent_by_merge {
             return Ok(());
         }
         self.save(session, changes).await
@@ -508,7 +515,36 @@ impl Index {
 
     /// Commits `changes` on top of this device's head, moves the account's
     /// pointer to it, and tells the account's other devices.
+    ///
+    /// When the session's client pays for tabs ([`TabPayer`]), the tokens it
+    /// has handed to nodes since the last save leave the wallet with this
+    /// one. Storing the commit may open tabs itself; those tokens leave with
+    /// one more commit. Tokens that commit spends are left in the wallet: the
+    /// first node offered one refuses it as spent, and it is dropped then.
     pub async fn save(
+        &mut self,
+        session: &Session<'_>,
+        mut changes: Vec<Change>,
+    ) -> Result<(), IndexError> {
+        let Some(payer) = session.client.payer() else {
+            return self.commit(session, changes).await;
+        };
+        let spent = payer.spent().await;
+        changes.extend(forget_tokens(&spent));
+        self.commit(session, changes).await?;
+        payer.forget_spent(&spent).await;
+        let spent_by_commit = payer.spent().await;
+        if spent_by_commit.is_empty() {
+            return Ok(());
+        }
+        self.commit(session, forget_tokens(&spent_by_commit))
+            .await?;
+        payer.forget_spent(&spent_by_commit).await;
+        Ok(())
+    }
+
+    /// Commits `changes`, moves the account's pointer and sends the notice.
+    async fn commit(
         &mut self,
         session: &Session<'_>,
         changes: Vec<Change>,
@@ -631,6 +667,16 @@ fn to_file(name: &str, fields: &BTreeMap<u32, Value>) -> Result<IndexedFile, Ind
 /// The name of the wallet entry holding `token`.
 fn token_entry(token: &Token) -> String {
     format!("{TOKEN_PREFIX}{}", hex::encode(token.message))
+}
+
+/// The changes that take `tokens` out of the wallet.
+fn forget_tokens(tokens: &[Token]) -> Vec<Change> {
+    tokens
+        .iter()
+        .map(|token| Change::Remove {
+            entry: token_entry(token),
+        })
+        .collect()
 }
 
 fn to_keys(name: &str, fields: &BTreeMap<u32, Value>) -> Result<CollectionKeys, IndexError> {

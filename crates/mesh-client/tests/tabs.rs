@@ -4,20 +4,29 @@
 mod test_nodes;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
+use axum::{Json, Router};
 use mesh_client::account::Account;
 use mesh_client::index::{Index, Session, unix_now};
 use mesh_client::sign_in::{auth_key, sign_up};
+use mesh_client::tab_payer::TabPayer;
 use mesh_client::tab_renewal::NodePrices;
 use mesh_client::tabs::{move_into_tabs, new_tab_name, open_tabs};
 use mesh_client::tokens::get_tokens;
-use mesh_client::{NodeClient, NodeRequestError, upload};
+use mesh_client::wallet::Wallet;
+use mesh_client::{NodeClient, NodeList, NodeRequestError, UploadError, upload};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::PieceId;
 use mesh_core::node_list::{CoordinatorList, ListedCoordinator, NodeSnapshot};
+use mesh_core::protocol::LeaseResponse;
 use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::Signed;
+use mesh_core::tabs::{StoreQuery, TabResponse};
 use mesh_core::tokens::{Token, TokenKind};
 use mesh_node::{NodeSettings, Registration, register};
 use reqwest::StatusCode;
@@ -290,6 +299,265 @@ async fn a_node_the_coordinator_does_not_run_refuses_allowance_tokens() {
             ..
         })
     ));
+}
+
+/// A client that opens a tab on any node that asks for one, drawing on
+/// `tokens` at the prices the coordinator lists for `nodes`.
+async fn paying_client(
+    coordinator: &str,
+    coordinators: &CoordinatorList,
+    nodes: &[TestNode],
+    tokens: Vec<Token>,
+) -> NodeClient {
+    let client = NodeClient::new().unwrap();
+    let prices = NodePrices::fetch(&client, coordinator, coordinators)
+        .await
+        .unwrap();
+    let payer = TabPayer::new(Wallet::new(tokens), &node_list(nodes), &prices);
+    client.paying_with(Arc::new(payer))
+}
+
+#[tokio::test]
+async fn a_file_is_stored_on_a_paid_network_with_no_tab_opened_beforehand() {
+    let (_data, nodes, tokens, coordinator, coordinators, _auth) = start_with_account().await;
+    let client = paying_client(&coordinator, &coordinators, &nodes, tokens).await;
+    let list = node_list(&nodes);
+    let file = random_file(100_000, 8);
+
+    let manifest = upload(
+        &client,
+        &list,
+        &Account::generate().dedup_key(),
+        file.as_slice(),
+        LEASE,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        download_bytes(&client, &list, &manifest).await.unwrap(),
+        file
+    );
+    // Each of the six nodes the pieces went to got a tab of one token, which
+    // is more than these pieces cost there.
+    let payer = client.payer().unwrap();
+    assert_eq!(payer.spent().await.len(), 6);
+    // The tabs end in a month, and so do the pieces stored against them.
+    let thirty_days = Duration::from_secs(30 * 24 * 60 * 60);
+    let two_months = 2 * thirty_days;
+    assert!(payer.lasts(two_months).await < two_months);
+    assert_eq!(payer.lasts(Duration::from_secs(60)).await.as_secs(), 60);
+}
+
+#[tokio::test]
+async fn a_second_file_draws_on_the_tabs_the_first_opened() {
+    let (_data, nodes, tokens, coordinator, coordinators, _auth) = start_with_account().await;
+    let client = paying_client(&coordinator, &coordinators, &nodes, tokens).await;
+    let list = node_list(&nodes);
+    let dedup_key = Account::generate().dedup_key();
+
+    for seed in [9, 10] {
+        let file = random_file(100_000, seed);
+        upload(&client, &list, &dedup_key, file.as_slice(), LEASE, &[])
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(client.payer().unwrap().spent().await.len(), 6);
+}
+
+#[tokio::test]
+async fn an_empty_wallet_leaves_the_nodes_that_require_tokens_unpaid() {
+    let (_data, nodes, _tokens, coordinator, coordinators, _auth) = start_with_account().await;
+    let client = paying_client(&coordinator, &coordinators, &nodes, Vec::new()).await;
+    let file = random_file(100_000, 11);
+
+    let result = upload(
+        &client,
+        &node_list(&nodes),
+        &Account::generate().dedup_key(),
+        file.as_slice(),
+        LEASE,
+        &[],
+    )
+    .await;
+
+    assert!(matches!(result, Err(UploadError::NotEnoughNodes { .. })));
+    assert!(client.payer().unwrap().spent().await.is_empty());
+}
+
+#[tokio::test]
+async fn devices_save_and_merge_the_index_on_a_paid_network_without_opening_tabs_first() {
+    let (_data, nodes, tokens, coordinator, coordinators, _auth) = start_with_account().await;
+    let list = node_list(&nodes);
+    let account = Account::generate();
+    let dedup_key = account.dedup_key();
+
+    // The first device has no tokens in hand: the ones it adds pay for the
+    // commit that records them.
+    let first = paying_client(&coordinator, &coordinators, &nodes, Vec::new()).await;
+    let first_session = session(&first, &list, &account, "laptop");
+    let mut first_index = Index::default();
+    first_index
+        .add_tokens(&first_session, &tokens)
+        .await
+        .unwrap();
+    let file = random_file(100_000, 12);
+    let manifest = upload(&first, &list, &dedup_key, file.as_slice(), LEASE, &[])
+        .await
+        .unwrap();
+    first_index
+        .add_file(&first_session, "one.jpg", &manifest, unix_now() + 60)
+        .await
+        .unwrap();
+    // Six tabs were opened, and the tokens they took left the wallet.
+    assert_eq!(first_index.wallet().unwrap().tokens().len(), 20 - 6);
+
+    // A new device finds the wallet in the index and pays its own tabs.
+    let second = paying_client(&coordinator, &coordinators, &nodes, Vec::new()).await;
+    let second_session = session(&second, &list, &account, "phone");
+    let mut second_index = Index::default();
+    second_index.pull(&second_session).await.unwrap();
+    let file = random_file(100_000, 13);
+    let manifest = upload(&second, &list, &dedup_key, file.as_slice(), LEASE, &[])
+        .await
+        .unwrap();
+    second_index
+        .add_file(&second_session, "two.jpg", &manifest, unix_now() + 60)
+        .await
+        .unwrap();
+    assert_eq!(second_index.wallet().unwrap().tokens().len(), 20 - 12);
+
+    // The first device comes back, with the wallet it last saw, and saves
+    // something while the second device's head is the pointer's: its commit
+    // and the merge with the other head are stored on nodes it has no tab on
+    // yet. The tokens the second device spent are refused, and replaced.
+    let first = paying_client(
+        &coordinator,
+        &coordinators,
+        &nodes,
+        first_index.wallet().unwrap().tokens().to_vec(),
+    )
+    .await;
+    let first_session = session(&first, &list, &account, "laptop");
+    let file = random_file(100_000, 14);
+    let manifest = upload(&first, &list, &dedup_key, file.as_slice(), LEASE, &[])
+        .await
+        .unwrap();
+    first_index
+        .add_file(&first_session, "three.jpg", &manifest, unix_now() + 60)
+        .await
+        .unwrap();
+
+    let mut names: Vec<String> = first_index
+        .files()
+        .unwrap()
+        .into_iter()
+        .map(|file| file.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["one.jpg", "three.jpg", "two.jpg"]);
+    assert_eq!(first_index.wallet().unwrap().tokens().len(), 20 - 18);
+    assert!(first.payer().unwrap().spent().await.is_empty());
+}
+
+fn session<'a>(
+    client: &'a NodeClient,
+    list: &'a NodeList,
+    account: &'a Account,
+    device: &str,
+) -> Session<'a> {
+    Session {
+        client,
+        list,
+        account,
+        device: device.into(),
+        lease: LEASE,
+        coordinators: None,
+    }
+}
+
+/// What the node that runs dry saw.
+#[derive(Default)]
+struct DryNodeLog {
+    /// The names of the tabs paid, in order.
+    tabs_paid: Vec<String>,
+    /// How many pieces it took.
+    pieces_taken: usize,
+}
+
+/// A node that asks for a tab, takes one piece against it, and then runs the
+/// tab dry, so that the next piece only goes in after a second payment to the
+/// same tab.
+async fn start_node_that_runs_dry() -> (String, Arc<Mutex<DryNodeLog>>) {
+    let log = Arc::new(Mutex::new(DryNodeLog::default()));
+    let app = Router::new()
+        .route("/pieces/{id}", put(store_piece))
+        .route("/tabs/{name}", post(pay_tab))
+        .with_state(log.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, log)
+}
+
+async fn store_piece(
+    State(log): State<Arc<Mutex<DryNodeLog>>>,
+    Query(query): Query<StoreQuery>,
+) -> Response {
+    let mut log = log.lock().unwrap();
+    if query.tab.is_none() {
+        return StatusCode::PAYMENT_REQUIRED.into_response();
+    }
+    // The first payment covers one piece and no more.
+    if log.pieces_taken == 1 && log.tabs_paid.len() < 2 {
+        return StatusCode::INSUFFICIENT_STORAGE.into_response();
+    }
+    log.pieces_taken += 1;
+    (
+        StatusCode::CREATED,
+        Json(LeaseResponse { expires_at: 1_000 }),
+    )
+        .into_response()
+}
+
+async fn pay_tab(
+    State(log): State<Arc<Mutex<DryNodeLog>>>,
+    Path(name): Path<String>,
+) -> Json<TabResponse> {
+    log.lock().unwrap().tabs_paid.push(name);
+    Json(TabResponse {
+        balance_microtokens: 1_000_000,
+        expires_at: 1_000,
+    })
+}
+
+#[tokio::test]
+async fn a_tab_that_runs_dry_is_topped_up_instead_of_replaced() {
+    let (_data, nodes, tokens, coordinator, coordinators, _auth) = start_with_account().await;
+    let (url, log) = start_node_that_runs_dry().await;
+    // The dry node is listed under a real node's id, which has a price.
+    let mut list = node_list(&nodes[..1]);
+    list.nodes[0].url = url.clone();
+    let prices = NodePrices::fetch(&NodeClient::new().unwrap(), &coordinator, &coordinators)
+        .await
+        .unwrap();
+    let payer = Arc::new(TabPayer::new(Wallet::new(tokens), &list, &prices));
+    let client = NodeClient::new().unwrap().paying_with(payer.clone());
+
+    for piece in [b"first".to_vec(), b"second".to_vec()] {
+        client
+            .put(&url, &PieceId::of(&piece), piece, LEASE)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(payer.spent().await.len(), 2);
+    let log = log.lock().unwrap();
+    assert_eq!(log.pieces_taken, 2);
+    assert_eq!(log.tabs_paid.len(), 2);
+    assert_eq!(log.tabs_paid[0], log.tabs_paid[1]);
 }
 
 #[tokio::test]

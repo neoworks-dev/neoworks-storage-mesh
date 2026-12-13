@@ -173,7 +173,7 @@ pub async fn renew_through_tabs(
 ///
 /// Prices move at most 5% a day, and the node may have looked its price up
 /// before today's move, so the spare keeps the last pieces from not fitting.
-fn month_cost(lens: impl Iterator<Item = u64>, tokens_per_tb_month: u64) -> u64 {
+pub(crate) fn month_cost(lens: impl Iterator<Item = u64>, tokens_per_tb_month: u64) -> u64 {
     let cost: u64 = lens
         .map(|len| storage_cost(len, tokens_per_tb_month, MONTH_SECONDS))
         .sum();
@@ -182,8 +182,9 @@ fn month_cost(lens: impl Iterator<Item = u64>, tokens_per_tb_month: u64) -> u64 
 
 /// Pays the tab `name` on `node` from `wallet` until its balance covers
 /// `needed`, or the wallet has no tokens the node takes. Returns the balance
-/// and the tokens handed over.
-async fn fill_tab(
+/// and the tokens handed over. A tab that already holds something ends with
+/// that added to what is paid now.
+pub(crate) async fn fill_tab(
     client: &NodeClient,
     node: &str,
     name: &str,

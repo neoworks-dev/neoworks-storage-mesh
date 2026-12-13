@@ -23,6 +23,7 @@ use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 
 use crate::node_latency::LatencyTable;
+use crate::tab_payer::{Shortage, TabPayer};
 
 /// How long one request to a node may take before the node counts as
 /// unreachable.
@@ -38,6 +39,9 @@ pub struct NodeClient {
     /// The tab to store pieces against, by node URL, on nodes that require
     /// tokens. Pieces for other nodes get a lease of the asked length.
     tabs: Arc<Mutex<HashMap<String, String>>>,
+    /// Opens tabs when a node asks for one; clients without it leave such
+    /// nodes to placement to pass over.
+    payer: Option<Arc<TabPayer>>,
 }
 
 /// A request to a node that did not succeed.
@@ -105,6 +109,7 @@ impl NodeClient {
             http,
             latencies: Arc::default(),
             tabs: Arc::default(),
+            payer: None,
         })
     }
 
@@ -164,6 +169,25 @@ impl NodeClient {
         }
         let answer: BatchRenewResponse = read_json(node, response).await?;
         Ok(answer.lease_ends)
+    }
+
+    /// A client that shares this one's connections, latencies and tabs and
+    /// also opens tabs on nodes that ask for one, paid by `payer`.
+    pub fn paying_with(&self, payer: Arc<TabPayer>) -> NodeClient {
+        NodeClient {
+            payer: Some(payer),
+            ..self.clone()
+        }
+    }
+
+    /// The payer of this client's tabs, if it has one.
+    pub fn payer(&self) -> Option<&TabPayer> {
+        self.payer.as_deref()
+    }
+
+    /// The tab pieces for `node` are stored against, if one was paid.
+    pub(crate) fn tab_of(&self, node: &str) -> Option<String> {
+        self.lock_tabs().get(node).cloned()
     }
 
     fn lock_tabs(&self) -> MutexGuard<'_, HashMap<String, String>> {
@@ -283,6 +307,9 @@ impl NodeClient {
     /// Stores `bytes` as the piece `id` on `node` for `lease`, or against the
     /// node's tab when one was paid, and returns when the lease ends, in Unix
     /// seconds on the node's clock.
+    ///
+    /// With a [`TabPayer`] attached, a node that wants a tab, or more in its
+    /// tab, is paid and asked once more; see [`TabPayer`].
     pub async fn put(
         &self,
         node: &str,
@@ -290,17 +317,48 @@ impl NodeClient {
         bytes: Vec<u8>,
         lease: Duration,
     ) -> Result<u64, NodeRequestError> {
+        let tab = self.tab_of(node);
+        let error = match self.put_once(node, id, &bytes, lease, tab.as_deref()).await {
+            Ok(lease_end) => return Ok(lease_end),
+            Err(error) => error,
+        };
+        let Some(payer) = &self.payer else {
+            return Err(error);
+        };
+        let Some(shortage) = shortage_of(&error, tab.as_deref()) else {
+            return Err(error);
+        };
+        if !payer
+            .pay_for_piece(self, node, bytes.len() as u64, shortage)
+            .await
+        {
+            return Err(error);
+        }
+        let tab = self.tab_of(node);
+        self.put_once(node, id, &bytes, lease, tab.as_deref()).await
+    }
+
+    /// One try at storing `bytes` as the piece `id`, against `tab` when there
+    /// is one.
+    async fn put_once(
+        &self,
+        node: &str,
+        id: &PieceId,
+        bytes: &[u8],
+        lease: Duration,
+        tab: Option<&str>,
+    ) -> Result<u64, NodeRequestError> {
         let piece_url = node_url(node, &piece_path(id));
         // A node with a tab paid gets the piece against it; its lease is then
         // the tab's, whatever `lease` asks for.
-        let url = match self.lock_tabs().get(node) {
+        let url = match tab {
             Some(tab) => format!("{piece_url}?tab={tab}"),
             None => with_lease(piece_url, lease),
         };
         let response = self
             .http
             .put(url)
-            .body(bytes)
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|source| unreachable(node, source))?;
@@ -405,6 +463,20 @@ impl NodeClient {
     }
 }
 
+/// What a node that refused a piece sent against `tab` lacks, when it is a
+/// tab or tokens in one that can be paid for.
+fn shortage_of<'a>(error: &NodeRequestError, tab: Option<&'a str>) -> Option<Shortage<'a>> {
+    let NodeRequestError::Refused { status, .. } = error else {
+        return None;
+    };
+    match (*status, tab) {
+        (StatusCode::PAYMENT_REQUIRED, tab) => Some(Shortage::NoTab(tab)),
+        // Without a tab, `507` is not about one.
+        (StatusCode::INSUFFICIENT_STORAGE, Some(tab)) => Some(Shortage::EmptyTab(tab)),
+        _ => None,
+    }
+}
+
 /// `path` on `node`, whose base URL may end in a slash or not.
 fn node_url(node: &str, path: &str) -> String {
     format!("{}{path}", node.trim_end_matches('/'))
@@ -450,5 +522,51 @@ fn unreachable(node: &str, source: reqwest::Error) -> NodeRequestError {
     NodeRequestError::Unreachable {
         node: node.to_string(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused_with(status: StatusCode) -> NodeRequestError {
+        NodeRequestError::Refused {
+            node: "http://node".into(),
+            status,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_missing_tab_is_paid_with_a_new_one() {
+        let error = refused_with(StatusCode::PAYMENT_REQUIRED);
+
+        assert!(matches!(
+            shortage_of(&error, None),
+            Some(Shortage::NoTab(None))
+        ));
+        // A tab the node no longer knows, such as one that ended.
+        assert!(matches!(
+            shortage_of(&error, Some("old")),
+            Some(Shortage::NoTab(Some("old")))
+        ));
+    }
+
+    #[test]
+    fn an_empty_tab_is_topped_up_but_a_full_node_is_not_paid() {
+        let error = refused_with(StatusCode::INSUFFICIENT_STORAGE);
+
+        assert!(matches!(
+            shortage_of(&error, Some("tab")),
+            Some(Shortage::EmptyTab("tab"))
+        ));
+        assert!(shortage_of(&error, None).is_none());
+    }
+
+    #[test]
+    fn other_refusals_are_not_a_shortage() {
+        let error = refused_with(StatusCode::BAD_REQUEST);
+
+        assert!(shortage_of(&error, Some("tab")).is_none());
     }
 }
