@@ -19,6 +19,10 @@
 			<span class="value">{formatCount(totals.pieces_stored)}</span>
 		</div>
 		<div class="figure">
+			<span class="label">Repairs received</span>
+			<span class="value">{formatCount(totals.repairs_received)}</span>
+		</div>
+		<div class="figure">
 			<span class="label">Renewals</span>
 			<span class="value">{formatCount(totals.renewals)}</span>
 		</div>
@@ -43,8 +47,13 @@
 	<ul class="muted small notes">
 		<li>
 			A piece counts as stored when the node did not hold it before. Storing a piece again only
-			extends its lease, which counts as a renewal. Pieces that coordinators repair onto your node
-			are inside the pieces stored.
+			extends its lease, which counts as a renewal.
+		</li>
+		<li>
+			A repair is a piece your coordinator rebuilt after another node lost it, and stored on yours.
+			It counts as a repair received, not as a piece stored. The coordinator signs its repairs, and
+			your node counts only those signed by the coordinator it is registered with. A repair by
+			another coordinator is counted among the pieces stored.
 		</li>
 		<li>
 			An audit is a check that your node still has a piece. It is passed when the node answers

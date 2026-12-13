@@ -16,6 +16,8 @@ use mesh_core::protocol::{
     IDENTITY_ROUTE, LeaseResponse, NodeIdentity, PointerConflict, challenge_path, lease_path,
     piece_path, pointer_path,
 };
+use mesh_core::repair_mark::{self, REPAIR_HEADER, RepairMark};
+use mesh_core::signed::Signed;
 use mesh_core::tabs::{OpenTabRequest, TabResponse, tab_path, tab_pieces_path};
 use mesh_core::tokens::Token;
 use reqwest::header::CONTENT_TYPE;
@@ -290,6 +292,32 @@ impl NodeClient {
         bytes: Vec<u8>,
         lease: Duration,
     ) -> Result<u64, NodeRequestError> {
+        self.put_marked(node, id, bytes, lease, None).await
+    }
+
+    /// Stores `bytes` like [`put`](Self::put), with `mark` saying that a
+    /// coordinator's repair stores them, which the node counts apart from
+    /// other stores when the coordinator signed it
+    /// ([`mesh_core::repair_mark`]).
+    pub async fn put_repair(
+        &self,
+        node: &str,
+        id: &PieceId,
+        bytes: Vec<u8>,
+        lease: Duration,
+        mark: &Signed<RepairMark>,
+    ) -> Result<u64, NodeRequestError> {
+        self.put_marked(node, id, bytes, lease, Some(mark)).await
+    }
+
+    async fn put_marked(
+        &self,
+        node: &str,
+        id: &PieceId,
+        bytes: Vec<u8>,
+        lease: Duration,
+        mark: Option<&Signed<RepairMark>>,
+    ) -> Result<u64, NodeRequestError> {
         let piece_url = node_url(node, &piece_path(id));
         // A node with a tab paid gets the piece against it; its lease is then
         // the tab's, whatever `lease` asks for.
@@ -297,10 +325,11 @@ impl NodeClient {
             Some(tab) => format!("{piece_url}?tab={tab}"),
             None => with_lease(piece_url, lease),
         };
-        let response = self
-            .http
-            .put(url)
-            .body(bytes)
+        let mut request = self.http.put(url).body(bytes);
+        if let Some(mark) = mark {
+            request = request.header(REPAIR_HEADER, repair_mark::header_value(mark));
+        }
+        let response = request
             .send()
             .await
             .map_err(|source| unreachable(node, source))?;

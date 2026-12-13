@@ -15,12 +15,14 @@ use mesh_core::earnings::{EARNINGS_ROUTE, EarningsRequest, NodeEarnings};
 use mesh_core::node_list::{CoordinatorList, ListedCoordinator, NodeSnapshot};
 use mesh_core::prices::{NodeClass, PriceTable};
 use mesh_core::protocol::piece_path;
+use mesh_core::repair_mark::RepairMark;
 use mesh_core::sign_in::KdfParams;
 use mesh_core::signed::{Signed, SigningKey};
 use mesh_core::tokens::{SPEND_ROUTE, SpendRequest, Token, TokenKind};
 use mesh_node::dashboard_api::{
-    EARNINGS_ROUTE as DASHBOARD_EARNINGS_ROUTE, EstimatedReturns, OperatorSettings, RETURNS_ROUTE,
-    SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE, SettingsUpdate, SetupRequest, TokenEarnings,
+    ACTIVITY_ROUTE, EARNINGS_ROUTE as DASHBOARD_EARNINGS_ROUTE, EstimatedReturns, NodeActivity,
+    OperatorSettings, RETURNS_ROUTE, SESSION_ROUTE, SETTINGS_ROUTE, SETUP_ROUTE, SettingsUpdate,
+    SetupRequest, TokenEarnings,
 };
 use mesh_node::{
     DashboardSettings, NodeData, NodeSettings, OfferedCapacity, OperatorEmail, Registration,
@@ -98,7 +100,10 @@ async fn start_node(coordinator: &str, offered_bytes: u64) -> DashboardNode {
     tokio::spawn(mesh_node::serve_with_dashboard(
         listener,
         node_data,
-        NodeSettings::default(),
+        NodeSettings {
+            coordinator: Some(coordinator.to_string()),
+            ..NodeSettings::default()
+        },
         dashboard_listener,
         settings,
     ));
@@ -510,6 +515,91 @@ async fn a_change_of_the_offered_space_reaches_the_coordinator() {
     let answer: OperatorSettings = serde_json::from_slice(&changed.bytes().await.unwrap()).unwrap();
     assert_eq!(answer.capacity_bytes, Some(9_000_000));
     wait_for_listed_capacity(&coordinator, node.node_id(), 9_000_000).await;
+}
+
+/// The key the coordinator in `directory` signs with.
+fn coordinator_signing_key(directory: &TempDir) -> SigningKey {
+    let text = std::fs::read_to_string(directory.path().join("coordinator.key")).unwrap();
+    let mut seed = [0u8; 32];
+    hex::decode_to_slice(text.trim(), &mut seed).unwrap();
+    SigningKey::from_bytes(&seed)
+}
+
+/// Waits until the coordinator publishes a node list, which is what a node
+/// learns the coordinator's key from.
+async fn wait_for_a_node_list(coordinator: &str) {
+    for _ in 0..100 {
+        let answered = reqwest::get(format!("{coordinator}/node-list")).await;
+        if answered.is_ok_and(|response| response.status().is_success()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the coordinator published no node list");
+}
+
+fn repair_mark(key: &SigningKey, piece: &[u8], node_id: NodeId) -> Signed<RepairMark> {
+    Signed::sign(
+        key,
+        RepairMark {
+            piece_id: PieceId::of(piece),
+            node_id,
+            issued_at: unix_now(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_repair_the_coordinator_signed_is_counted_apart_from_other_stores() {
+    let (coordinator_directory, coordinator, _) = start_coordinator(&[]).await;
+    wait_for_a_node_list(&coordinator).await;
+    let node = start_node(&coordinator, 1_000_000).await;
+    let coordinator_key = coordinator_signing_key(&coordinator_directory);
+    let forger = SigningKey::from_bytes(&[5; 32]);
+    let client = NodeClient::new().unwrap();
+    let lease = Duration::from_secs(3600);
+    let repaired = vec![1u8; 300];
+    let forged = vec![2u8; 300];
+    let replayed = vec![3u8; 300];
+    let by_a_user = vec![4u8; 300];
+
+    // A repair with the coordinator's mark.
+    let mark = repair_mark(&coordinator_key, &repaired, node.node_id());
+    client
+        .put_repair(
+            &node.piece_url,
+            &PieceId::of(&repaired),
+            repaired,
+            lease,
+            &mark,
+        )
+        .await
+        .unwrap();
+    // A user claiming a repair with a mark of their own.
+    let mark = repair_mark(&forger, &forged, node.node_id());
+    client
+        .put_repair(&node.piece_url, &PieceId::of(&forged), forged, lease, &mark)
+        .await
+        .unwrap();
+    // A user reusing the coordinator's mark of the first piece on another.
+    let mark = repair_mark(&coordinator_key, b"the repaired piece", node.node_id());
+    client
+        .put_repair(
+            &node.piece_url,
+            &PieceId::of(&replayed),
+            replayed,
+            lease,
+            &mark,
+        )
+        .await
+        .unwrap();
+    // A user storing a piece the usual way.
+    node.store_piece(by_a_user).await;
+
+    let answer = node.get(ACTIVITY_ROUTE).await;
+    let activity: NodeActivity = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    assert_eq!(activity.totals.repairs_received, 1);
+    assert_eq!(activity.totals.pieces_stored, 3);
 }
 
 /// Waits until the coordinator's node list has `node_id` with `capacity_bytes`.

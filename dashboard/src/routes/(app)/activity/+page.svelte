@@ -26,7 +26,7 @@
 <div class="page">
 	<div class="page-header">
 		<h1>Activity</h1>
-		<p class="muted">What your node stored, renewed and answered.</p>
+		<p class="muted">What your node stored, repaired, renewed and answered.</p>
 	</div>
 
 	{#if loadError !== null}
@@ -55,6 +55,17 @@
 						label: 'Stored',
 						tone: 'good',
 						values: hours.map((hour) => hour.pieces_stored)
+					}
+				]}
+			/>
+			<HourlyChart
+				title="Repairs received"
+				{hourStarts}
+				layers={[
+					{
+						label: 'Repaired',
+						tone: 'good',
+						values: hours.map((hour) => hour.repairs_received)
 					}
 				]}
 			/>

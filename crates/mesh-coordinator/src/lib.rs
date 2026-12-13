@@ -227,6 +227,7 @@ pub async fn serve(
         latest: latest.clone(),
         prices: prices.clone(),
         own_key: CoordinatorKey(data.key.verifying_key().to_bytes()),
+        signing_key: data.key.clone(),
         coordinators: chunk_owners.clone(),
         unreachable_since: Mutex::new(HashMap::new()),
     };

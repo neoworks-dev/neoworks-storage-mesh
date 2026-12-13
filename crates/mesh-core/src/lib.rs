@@ -4,8 +4,8 @@
 //! crate, so it holds exactly what they have to agree on: how pieces and nodes
 //! are addressed, how a chunk is cut into pieces, how a node proves it holds
 //! a piece, what a signed pointer is, what the signed node list holds, what
-//! storage costs, how mailboxes are addressed, and what the requests between
-//! them look like.
+//! storage costs, how mailboxes are addressed, how a coordinator marks a
+//! repair's store, and what the requests between them look like.
 
 mod canonical_hex;
 pub mod chunk_registry;
@@ -20,6 +20,7 @@ mod piece_id;
 pub mod pointer;
 pub mod prices;
 pub mod protocol;
+pub mod repair_mark;
 pub mod sign_in;
 pub mod signed;
 pub mod speed_test;

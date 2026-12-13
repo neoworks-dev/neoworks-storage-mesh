@@ -46,6 +46,7 @@ mod piece_directory;
 mod piece_store;
 mod pointer_store;
 mod registration;
+mod repair_marks;
 mod returns_estimate;
 mod routes;
 mod settings;

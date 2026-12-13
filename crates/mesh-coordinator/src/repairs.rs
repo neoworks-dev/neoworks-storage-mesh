@@ -27,6 +27,10 @@
 //! holds what the failed node no longer earns ([`crate::earnings`]). That
 //! value was paid for exactly the pieces the node held, so the owner pays
 //! nothing twice. Repair traffic itself is not charged.
+//!
+//! Each store carries a [`RepairMark`] signed with the coordinator's key, so
+//! that a node registered here counts the piece as a repair received and not
+//! as a store by a user.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -39,6 +43,8 @@ use mesh_client::tabs::new_tab_name;
 use mesh_client::{NodeClient, NodeInfo, NodeList, NodeRequestError};
 use mesh_core::chunk_registry::{ChunkLocations, RegisteredPiece, chunk_keepers};
 use mesh_core::node_list::{CoordinatorKey, CoordinatorList, ListedCoordinator};
+use mesh_core::repair_mark::RepairMark;
+use mesh_core::signed::{Signed, SigningKey};
 use mesh_core::tabs::storage_cost;
 use mesh_core::tokens::{MICROTOKENS_PER_TOKEN, MONTH_SECONDS, month_of};
 use mesh_core::{NodeId, PieceId};
@@ -65,6 +71,8 @@ pub struct Repairer {
     pub prices: Arc<LatestPrices>,
     /// The coordinator's own key, which its snapshots are checked with.
     pub own_key: CoordinatorKey,
+    /// The key behind `own_key`, which signs the mark on each repair's store.
+    pub signing_key: SigningKey,
     /// All coordinators, when there are several, which say who keeps each
     /// chunk; `None` when this one keeps every chunk alone.
     pub coordinators: Option<Arc<CoordinatorList>>,
@@ -381,7 +389,7 @@ impl Repairer {
         let id = PieceId::of(bytes);
         // Nodes grant up to 30 days by default; the owner renews from there.
         let lease = Duration::from_secs(expires_at.saturating_sub(now).min(MONTH_SECONDS));
-        match self.client.put(&node.url, &id, bytes.to_vec(), lease).await {
+        match self.put_as_repair(node, &id, bytes, lease).await {
             Ok(_) => return Ok(true),
             Err(NodeRequestError::Refused { status, .. }) if needs_a_tab(status) => {}
             Err(error) => {
@@ -393,11 +401,31 @@ impl Repairer {
             return Ok(false);
         }
         // The client stores against the tab it just paid on this node.
-        Ok(self
-            .client
-            .put(&node.url, &id, bytes.to_vec(), lease)
+        Ok(self.put_as_repair(node, &id, bytes, lease).await.is_ok())
+    }
+
+    /// Stores the piece `id` on `node` with this coordinator's mark on the
+    /// request, which tells the node that it is a repair.
+    async fn put_as_repair(
+        &self,
+        node: &NodeInfo,
+        id: &PieceId,
+        bytes: &[u8],
+        lease: Duration,
+    ) -> Result<u64, NodeRequestError> {
+        // Signed anew for each request, since a mark only counts near the
+        // time it was issued and a round can run for a while.
+        let mark = Signed::sign(
+            &self.signing_key,
+            RepairMark {
+                piece_id: *id,
+                node_id: node.id,
+                issued_at: unix_now(),
+            },
+        );
+        self.client
+            .put_repair(&node.url, id, bytes.to_vec(), lease, &mark)
             .await
-            .is_ok())
     }
 
     /// Opens a tab on `node` that covers `len` bytes for a month at its

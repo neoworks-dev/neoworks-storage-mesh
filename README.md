@@ -286,11 +286,17 @@ renewing, how many are at risk (due within a week or overdue), and when the
 account's index last changed. The node reads the account's index in the
 background every 15 minutes, and a page load shows the last read. It only
 reads: it never saves to the index, renews files or spends tokens. The
-dashboard also shows what the node did lately: pieces stored, leases renewed
-and storage challenges answered, in all and for each hour of the last day.
-They are counted in `activity.sqlite3` in the data directory. A coordinator's
-repair stores a piece like any user does, so the node cannot tell repairs
-apart and counts them among the pieces stored.
+dashboard also shows what the node did lately: pieces stored, repairs
+received, leases renewed and storage challenges answered, in all and for each
+hour of the last day. They are counted in `activity.sqlite3` in the data
+directory. A coordinator's repair stores a piece with the same request a user
+does, plus a mark signed with the coordinator's key. The node counts the
+store as a repair received when the mark is for that piece, on that node,
+made within the last 10 minutes, and signed by the key of the coordinator the
+node is registered with, which it reads from the node list the coordinator
+publishes. Anything else counts as an ordinary store, so a user who forges a
+mark gains nothing, and a repair by another coordinator than the node's own
+is counted among the pieces stored.
 
 ## License
 

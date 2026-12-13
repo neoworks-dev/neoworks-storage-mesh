@@ -711,6 +711,7 @@ fn counted_in_the_series(activity: &NodeActivity) -> ActivityCounts {
     let mut sum = ActivityCounts::default();
     for hour in &activity.hours {
         sum.pieces_stored += hour.counts.pieces_stored;
+        sum.repairs_received += hour.counts.repairs_received;
         sum.renewals += hour.counts.renewals;
         sum.audits_asked += hour.counts.audits_asked;
         sum.audits_passed += hour.counts.audits_passed;
@@ -774,6 +775,7 @@ async fn the_activity_moves_as_pieces_are_stored_renewed_and_audited() {
     let after = activity_of(&node, &cookie).await;
     let expected = ActivityCounts {
         pieces_stored: 2,
+        repairs_received: 0,
         renewals: 1,
         audits_asked: 2,
         audits_passed: 1,

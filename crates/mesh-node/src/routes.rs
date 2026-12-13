@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -23,6 +23,7 @@ use mesh_core::protocol::{
     MAX_CHALLENGE_SEGMENTS, MAX_PIECE_BYTES, NodeIdentity, PIECE_ROUTE, POINTER_ROUTE,
     PointerConflict,
 };
+use mesh_core::repair_mark::REPAIR_HEADER;
 use mesh_core::signed::SigningKey;
 use mesh_core::tabs::StoreQuery;
 use mesh_core::{NodeId, PieceId};
@@ -35,6 +36,7 @@ use crate::mailbox_store::MailboxStore;
 use crate::own_price::OwnPrice;
 use crate::piece_store::{ChallengeAnswer, PieceStore, StoreError};
 use crate::pointer_store::{PointerPut, PointerStore, PointerStoreError};
+use crate::repair_marks::RepairMarks;
 use crate::settings::NodeSettings;
 use crate::speed_test::{self, SpeedTests};
 use crate::tab_book::TabBook;
@@ -65,6 +67,8 @@ pub(crate) struct Node {
     pub(crate) http: reqwest::Client,
     pub(crate) speed_tests: Arc<SpeedTests>,
     pub(crate) usage: Arc<UsageCount>,
+    /// Tells a coordinator's repair from another store.
+    pub(crate) repair_marks: Arc<RepairMarks>,
 }
 
 /// The router of the node with `key`, serving `store`, `pointers`, `tabs`
@@ -106,6 +110,7 @@ pub fn router(
         token_coordinator: settings.require_tokens.clone(),
         price,
         key,
+        repair_marks: Arc::new(RepairMarks::new(settings.coordinator.clone(), http.clone())),
         http,
         speed_tests: Arc::new(SpeedTests::new()),
         usage: Arc::new(UsageCount::default()),
@@ -136,6 +141,7 @@ async fn put_piece(
     State(node): State<Node>,
     Path(id): Path<PieceId>,
     Query(query): Query<StoreQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // Checked before charging a tab, so bytes that would be refused anyway
@@ -148,7 +154,19 @@ async fn put_piece(
         Ok(expires_at) => expires_at,
         Err(refusal) => return refusal.into_response(),
     };
-    match node.store.put(&id, &body, expires_at).await {
+    // Checked after the payment, so a store that is refused anyway cannot
+    // make the node ask its coordinator for its key.
+    let mark = headers.get(REPAIR_HEADER);
+    let is_repair = node
+        .repair_marks
+        .is_repair(mark, &id, &node.identity.node_id, unix_now())
+        .await;
+    let stored = if is_repair {
+        node.store.put_repair(&id, &body, expires_at).await
+    } else {
+        node.store.put(&id, &body, expires_at).await
+    };
+    match stored {
         Ok(expires_at) => (StatusCode::CREATED, Json(LeaseResponse { expires_at })).into_response(),
         Err(StoreError::WrongId) => (
             StatusCode::BAD_REQUEST,

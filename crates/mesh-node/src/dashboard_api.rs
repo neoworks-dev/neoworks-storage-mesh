@@ -27,7 +27,8 @@
 //! - `GET /api/returns` returns the [`EstimatedReturns`]: the node's price
 //!   class and what the space it offers would earn at that price.
 //! - `GET /api/activity` returns the [`NodeActivity`]: what the node stored,
-//!   renewed and answered, in all and for each hour of the last day.
+//!   received as repairs, renewed and answered, in all and for each hour of
+//!   the last day.
 //! - `GET /api/account-sync` returns the [`AccountSync`]: what the operator's
 //!   own NeoWorks account keeps in the mesh, read from the account's index
 //!   in the background. `linked: false` until the operator signed in to the
@@ -248,14 +249,20 @@ pub const ESTIMATE_NOTE: &str = "Estimates, not promises. They multiply today's 
 
 /// How many of each thing the node counts.
 ///
-/// The node cannot tell a piece stored by a user from one stored by a
-/// coordinator's repair, since both are plain stores, so repairs are inside
-/// `pieces_stored` and not counted apart.
+/// A piece stored by a coordinator's repair is counted in `repairs_received`
+/// and not in `pieces_stored`, when the repair carries the signed mark of the
+/// coordinator the node is registered with
+/// ([`mesh_core::repair_mark`]). A repair by another coordinator counts as
+/// an ordinary store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityCounts {
-    /// Pieces the node did not hold and now does. Storing a piece it already
-    /// holds only extends its lease and is not counted.
+    /// Pieces the node did not hold and now does, stored by users and by
+    /// repairs that did not carry the mark. Storing a piece it already holds
+    /// only extends its lease and is not counted.
     pub pieces_stored: u64,
+    /// Pieces the node did not hold and now does, stored by its
+    /// coordinator's repair after another node lost them.
+    pub repairs_received: u64,
     /// Leases of pieces the node holds that were extended by a renewal.
     pub renewals: u64,
     /// Storage challenges the node received for a piece, whether it held the

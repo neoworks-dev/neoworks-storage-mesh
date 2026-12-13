@@ -82,6 +82,7 @@ export interface EstimatedReturns {
 /** How many of each thing the node counts. */
 export interface ActivityCounts {
 	pieces_stored: number;
+	repairs_received: number;
 	renewals: number;
 	audits_asked: number;
 	audits_passed: number;

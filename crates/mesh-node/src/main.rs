@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
     let settings = NodeSettings {
         max_lease: Duration::from_secs(arguments.max_lease_days * 24 * 60 * 60),
         require_tokens: arguments.require_tokens.clone(),
+        coordinator: arguments.registration.coordinator.clone(),
         ..NodeSettings::default()
     };
     let data = match arguments.bucket.settings()? {

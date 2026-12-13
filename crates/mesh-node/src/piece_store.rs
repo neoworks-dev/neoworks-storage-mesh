@@ -125,6 +125,32 @@ impl PieceStore {
         bytes: &[u8],
         expires_at: u64,
     ) -> Result<u64, StoreError> {
+        self.put_counted(id, bytes, expires_at, ActivityKind::PieceStored)
+            .await
+    }
+
+    /// Stores `bytes` like [`put`](Self::put), for a coordinator's repair:
+    /// the dashboard counts it as a repair received instead of a piece
+    /// stored.
+    pub async fn put_repair(
+        &self,
+        id: &PieceId,
+        bytes: &[u8],
+        expires_at: u64,
+    ) -> Result<u64, StoreError> {
+        self.put_counted(id, bytes, expires_at, ActivityKind::RepairReceived)
+            .await
+    }
+
+    /// Stores the piece and, when the node did not hold it, counts one more
+    /// of `counted_as`.
+    async fn put_counted(
+        &self,
+        id: &PieceId,
+        bytes: &[u8],
+        expires_at: u64,
+        counted_as: ActivityKind,
+    ) -> Result<u64, StoreError> {
         // Without this check a client could store any bytes under any id, and
         // other clients would fetch garbage under a name they trust.
         if PieceId::of(bytes) != *id {
@@ -154,9 +180,7 @@ impl PieceStore {
         // written, since it holds the lock throughout.
         if !self.contains(id).await? {
             self.write(id, bytes).await?;
-            self.activity
-                .record(ActivityKind::PieceStored, unix_now())
-                .await;
+            self.activity.record(counted_as, unix_now()).await;
         }
         Ok(lease_end)
     }
@@ -498,6 +522,34 @@ mod tests {
         let activity = store.activity(unix_now()).await.unwrap();
         assert_eq!(activity.totals.pieces_stored, 2);
         assert_eq!(activity.hours.last().unwrap().counts.pieces_stored, 2);
+    }
+
+    #[tokio::test]
+    async fn a_repair_counts_as_a_repair_and_not_as_a_piece_stored() {
+        let (_directory, store) = store().await;
+        let repaired = b"repaired".to_vec();
+        let stored = b"stored".to_vec();
+
+        store
+            .put_repair(&PieceId::of(&repaired), &repaired, 1_000)
+            .await
+            .unwrap();
+        // Repairing a piece the node holds already only extends its lease.
+        store
+            .put_repair(&PieceId::of(&repaired), &repaired, 2_000)
+            .await
+            .unwrap();
+        store
+            .put(&PieceId::of(&stored), &stored, 1_000)
+            .await
+            .unwrap();
+
+        let activity = store.activity(unix_now()).await.unwrap();
+        assert_eq!(activity.totals.repairs_received, 1);
+        assert_eq!(activity.totals.pieces_stored, 1);
+        let counts = activity.hours.last().unwrap().counts;
+        assert_eq!(counts.repairs_received, 1);
+        assert_eq!(counts.pieces_stored, 1);
     }
 
     #[tokio::test]

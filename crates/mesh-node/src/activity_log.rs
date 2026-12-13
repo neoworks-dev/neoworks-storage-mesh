@@ -1,7 +1,7 @@
 //! What the node has done, counted in the data directory for the dashboard.
 //!
-//! The piece store counts pieces stored, leases renewed and storage
-//! challenges answered as they happen, in `<data>/activity.sqlite3`: a total
+//! The piece store counts pieces stored, repairs received, leases renewed and
+//! storage challenges answered as they happen, in `<data>/activity.sqlite3`: a total
 //! per kind, kept for as long as the node runs, and a count per kind for each
 //! hour of the last day, which is what the dashboard draws. The counts live in
 //! the data directory so that restarting the node, which updating its
@@ -28,6 +28,8 @@ const HOUR_SECONDS: u64 = 60 * 60;
 pub(crate) enum ActivityKind {
     /// A piece the node did not hold was written.
     PieceStored,
+    /// A piece the node did not hold was written by a coordinator's repair.
+    RepairReceived,
     /// A lease of a held piece was extended by a renewal.
     Renewal,
     /// A storage challenge for a piece was received.
@@ -41,6 +43,7 @@ impl ActivityKind {
     fn name(self) -> &'static str {
         match self {
             ActivityKind::PieceStored => "pieces_stored",
+            ActivityKind::RepairReceived => "repairs_received",
             ActivityKind::Renewal => "renewals",
             ActivityKind::AuditAsked => "audits_asked",
             ActivityKind::AuditPassed => "audits_passed",
@@ -183,6 +186,7 @@ fn window_start(now: u64) -> u64 {
 fn field_of<'a>(counts: &'a mut ActivityCounts, kind: &str) -> Option<&'a mut u64> {
     match kind {
         "pieces_stored" => Some(&mut counts.pieces_stored),
+        "repairs_received" => Some(&mut counts.repairs_received),
         "renewals" => Some(&mut counts.renewals),
         "audits_asked" => Some(&mut counts.audits_asked),
         "audits_passed" => Some(&mut counts.audits_passed),
