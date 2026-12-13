@@ -55,8 +55,7 @@
 		<p class="text-sm text-red" role="alert">Could not sign out. {signOutError}</p>
 	{/if}
 
-	<!-- `legacy` carries the old page styles for the pages not yet built from the design system. -->
-	<main class="legacy">
+	<main>
 		{@render children()}
 	</main>
 </div>
