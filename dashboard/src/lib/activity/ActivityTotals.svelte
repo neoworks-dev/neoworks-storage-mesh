@@ -32,7 +32,11 @@
 		</div>
 		<div class="figure">
 			<span class="label">Pass rate</span>
-			<span class="value">{passRate ?? 'No audits yet'}</span>
+			{#if passRate === null}
+				<span class="value none">No audits yet</span>
+			{:else}
+				<span class="value">{passRate}</span>
+			{/if}
 		</div>
 	</div>
 
@@ -54,8 +58,16 @@
 <style>
 	.totals {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
 		gap: var(--gap);
+	}
+
+	/* Words in place of a number, such as "No audits yet", read smaller than a number. */
+	.figure .value.none {
+		font-size: 1.1rem;
+		font-weight: 500;
+		color: var(--muted);
+		line-height: 1.9rem;
 	}
 
 	.notes {

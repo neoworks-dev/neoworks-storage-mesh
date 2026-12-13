@@ -244,7 +244,8 @@ own pages. A new build shows up without restarting the node.
 To work on the pages, start a node with `--dashboard-listen 127.0.0.1:7101`
 and run `npm run dev` in `dashboard/`, which serves the pages with live reload
 and sends the API calls to that node. `npm run check` type-checks the app and
-`npm test` tests its number formatting and the onboarding steps. Container images, which will build the
+`npm test` tests its number formatting, the onboarding steps and the chart
+arithmetic. Container images, which will build the
 dashboard, come with #114.
 
 The dashboard answers only to requests that name it as `localhost` or by an

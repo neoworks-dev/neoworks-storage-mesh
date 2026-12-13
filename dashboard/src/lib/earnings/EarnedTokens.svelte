@@ -41,7 +41,7 @@
 	<div class="card destination">
 		{#if earnings.operator_email === null}
 			<p>
-				No account is linked to this node, so released tokens wait at the coordinator.
+				The coordinator has no account on record for this node, so released tokens wait there.
 				<a href={resolve('/(app)/onboarding')}>Link your account in Onboarding</a>.
 			</p>
 		{:else}
