@@ -110,7 +110,6 @@ impl TokenIssuer {
     }
 
     /// The paid tokens `email` can still take.
-    #[cfg(test)]
     pub async fn balance(&self, email: &str) -> rusqlite::Result<u64> {
         let connection = self.connection.lock().await;
         balance_of(&connection, &normalize_email(email))

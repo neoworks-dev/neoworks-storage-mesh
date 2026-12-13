@@ -78,6 +78,7 @@ async fn start_coordinator(
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: url.clone(),
+            leaving_at: None,
         }],
     };
     let coordinators_for_chunks = (!others.is_empty()).then(|| {
@@ -107,6 +108,7 @@ async fn start_coordinators(
         listed.push(ListedCoordinator {
             key: data.public_key(),
             url: format!("http://{}", listener.local_addr().unwrap()),
+            leaving_at: None,
         });
         directories.push(directory);
         started.push((data, listener));
@@ -403,6 +405,7 @@ async fn a_coordinator_keeps_only_the_chunks_it_is_a_keeper_of() {
     let others = [7, 8].map(|byte| ListedCoordinator {
         key: CoordinatorKey([byte; 32]),
         url: "http://127.0.0.1:9".into(),
+        leaving_at: None,
     });
     let (_data, coordinator, own) = start_coordinator(Duration::ZERO, &others).await;
     let mut all = own.clone();

@@ -150,6 +150,7 @@ mod tests {
                 .map(|byte| ListedCoordinator {
                     key: CoordinatorKey([byte; 32]),
                     url: format!("https://coordinator-{byte}.example.org"),
+                    leaving_at: None,
                 })
                 .collect(),
         }

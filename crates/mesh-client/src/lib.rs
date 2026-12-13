@@ -38,7 +38,9 @@
 //!
 //! The list of coordinators a client trusts is not fixed: it takes the
 //! changes coordinators serve, each signed by most of the list before it
-//! ([`coordinator_list`]).
+//! ([`coordinator_list`]). A coordinator that announces it leaves there takes
+//! its accounts' balances with it, so accounts take their tokens out in time
+//! ([`leaving_coordinators`]).
 //!
 //! A new device signs in with an email and password, which lead it to the
 //! account's secret, locked in a pointer in the mesh ([`sign_in_bundle`]).
@@ -57,6 +59,7 @@ pub mod encryption;
 pub mod erasure;
 pub mod index;
 pub mod layout_choice;
+pub mod leaving_coordinators;
 pub mod mailboxes;
 mod manifest;
 pub mod merge;

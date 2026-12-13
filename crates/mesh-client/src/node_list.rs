@@ -347,6 +347,7 @@ mod tests {
             coordinators: vec![ListedCoordinator {
                 key: CoordinatorKey(coordinator.verifying_key().to_bytes()),
                 url: "https://coordinator.example.org".into(),
+                leaving_at: None,
             }],
         };
         let snapshot = NodeSnapshot {
@@ -387,6 +388,7 @@ mod tests {
             coordinators: vec![ListedCoordinator {
                 key: CoordinatorKey(coordinator.verifying_key().to_bytes()),
                 url: "https://coordinator.example.org".into(),
+                leaving_at: None,
             }],
         };
         let mut placed = listed(&key(1), &key(1), 1000);

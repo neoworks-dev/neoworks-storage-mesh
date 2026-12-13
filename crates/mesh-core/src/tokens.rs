@@ -35,6 +35,10 @@
 //!   [`IssueResponse`], or `403 Forbidden` past the allowance or balance.
 //! - `POST /tokens/spend` with a [`SpendRequest`] signed by the node returns
 //!   a [`SpendResponse`].
+//! - `POST /tokens/balance` with a [`BalanceRequest`] returns the account's
+//!   [`BalanceResponse`]. A balance is kept at the coordinator that sold the
+//!   tokens, so accounts ask it before it leaves
+//!   ([`crate::node_list::CoordinatorList::leaving`]) and take what is left.
 
 use blind_rsa_signatures::{MessageRandomizer, PublicKeySha384PSSRandomized, Signature};
 use serde::{Deserialize, Serialize};
@@ -52,6 +56,8 @@ pub const MONTH_TOKEN_KEY_ROUTE: &str = "/tokens/key/{kind}/{month}";
 pub const ISSUE_ROUTE: &str = "/tokens/issue";
 /// The route that spends a token.
 pub const SPEND_ROUTE: &str = "/tokens/spend";
+/// The route that says how many paid tokens an account can still take.
+pub const BALANCE_ROUTE: &str = "/tokens/balance";
 
 /// How long a token month is. Months of equal length keep every role's idea
 /// of which month it is the same, whatever the calendar says.
@@ -119,6 +125,22 @@ pub struct IssueRequest {
     pub kind: TokenKind,
     /// The blinded messages, one per token.
     pub blinded: Vec<HexBytes>,
+}
+
+/// Asks how many paid tokens an account can still take, as a signed-in
+/// account.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BalanceRequest {
+    pub email: String,
+    /// The auth key the account signs in with (`mesh_core::sign_in`).
+    #[serde(with = "hex")]
+    pub auth_key: [u8; 32],
+}
+
+/// The paid tokens an account can still take from this coordinator.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceResponse {
+    pub tokens: u64,
 }
 
 /// The blind signatures, in the order asked.

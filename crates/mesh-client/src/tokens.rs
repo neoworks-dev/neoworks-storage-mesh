@@ -11,7 +11,8 @@ use blind_rsa_signatures::{BlindSignature, DefaultRng, PublicKeySha384PSSRandomi
 use mesh_core::node_list::{CoordinatorList, TrustError};
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{
-    HexBytes, ISSUE_ROUTE, IssueRequest, IssueResponse, Token, TokenKey, TokenKind, token_key_path,
+    BALANCE_ROUTE, BalanceRequest, BalanceResponse, HexBytes, ISSUE_ROUTE, IssueRequest,
+    IssueResponse, Token, TokenKey, TokenKind, token_key_path,
 };
 use reqwest::StatusCode;
 
@@ -123,6 +124,40 @@ pub async fn get_tokens(
         });
     }
     Ok(tokens)
+}
+
+/// How many paid tokens the account `email` can still take from
+/// `coordinator`, proven with its `auth_key`.
+pub async fn balance(
+    client: &NodeClient,
+    coordinator: &str,
+    email: &str,
+    auth_key: [u8; 32],
+) -> Result<u64, TokenError> {
+    let url = format!("{}{BALANCE_ROUTE}", coordinator.trim_end_matches('/'));
+    let request = BalanceRequest {
+        email: email.to_string(),
+        auth_key,
+    };
+    // A request is plain strings and bytes, which always serialize.
+    let body = serde_json::to_vec(&request).expect("a balance request serializes");
+    let response = client
+        .http()
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(TokenError::WrongPassword);
+    }
+    if !response.status().is_success() {
+        return Err(refused(response).await);
+    }
+    let body = response.bytes().await?;
+    let answer: BalanceResponse =
+        serde_json::from_slice(&body).map_err(|_| TokenError::UnexpectedAnswer)?;
+    Ok(answer.tokens)
 }
 
 async fn issue(

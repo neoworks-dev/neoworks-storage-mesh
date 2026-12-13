@@ -183,6 +183,7 @@ async fn mailbox_keys_are_found_by_email_and_unknown_emails_look_alike() {
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: coordinator.clone(),
+            leaving_at: None,
         }],
     };
     let settings = CoordinatorSettings {

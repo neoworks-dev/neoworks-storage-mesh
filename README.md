@@ -118,6 +118,19 @@ and given to every coordinator with `add-list-change` (see the top of
 `--coordinator` asks for the changes since the version it holds, checks each
 one against the list before it, and keeps those in `mesh-coordinators.json`.
 
+A coordinator that is going to leave says so first: a version of the list
+gives it a `"leaving_at"`, in Unix seconds, and a later version drops it. A
+balance of paid tokens lives at the coordinator that sold them, so every
+`mesh` command with `--coordinator` warns while a coordinator on the list is
+leaving. `mesh rescue-tokens` takes the balance out into the wallet, in the
+last two weeks before the date; run it once a day until then, and nothing is
+attempted after the date. The password is read from standard input:
+
+```sh
+target/release/mesh rescue-tokens ana@example.org \
+  --coordinator http://127.0.0.1:7000 --coordinators coordinators.json
+```
+
 The manifest names nodes by id, so every command, `get` too, looks up where
 the nodes are now in the node list. Instead of a coordinator, `--nodes
 nodes.json` takes a list you write, as `mesh_client::NodeList` describes, with

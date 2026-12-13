@@ -245,6 +245,7 @@ impl Repairer {
             coordinators: vec![ListedCoordinator {
                 key: self.own_key,
                 url: String::new(),
+                leaving_at: None,
             }],
         };
         // The coordinator signed it itself, so this only fails if the key

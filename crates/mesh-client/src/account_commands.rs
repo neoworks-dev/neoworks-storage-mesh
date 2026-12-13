@@ -1,6 +1,6 @@
 //! The `mesh` commands that work through an account's index instead of
 //! manifest files: `account-new`, `sign-up`, `sign-in`, `store`, `ls`,
-//! `fetch`, `renew-all` and `take-tokens`.
+//! `fetch`, `renew-all`, `take-tokens` and `rescue-tokens`.
 //!
 //! The account's secret lives in a file, and this device's copy of the index
 //! in another, so that only what changed since the last run is fetched.
@@ -12,6 +12,7 @@ use anyhow::Context;
 use clap::Args;
 use mesh_client::account::Account;
 use mesh_client::index::{Index, Session, unix_now};
+use mesh_client::leaving_coordinators::rescue_into_wallet;
 use mesh_client::sign_in_bundle::{BUNDLE_KDF, BundlePlace, open_bundle, store_bundle};
 use mesh_client::tab_renewal::NodePrices;
 use mesh_client::tokens::get_tokens;
@@ -20,8 +21,8 @@ use mesh_core::sign_in::KdfParams;
 use mesh_core::tokens::TokenKind;
 
 use crate::{
-    NodeListArguments, coordinator_of, days_to_duration, download_to, load_node_list,
-    read_coordinator_list,
+    NodeListArguments, coordinator_of, days_to_duration, download_to, leaving_report,
+    load_node_list, read_coordinator_list,
 };
 
 /// What every account command needs.
@@ -299,6 +300,48 @@ pub async fn take_tokens(
         "{count} tokens added; the wallet holds {}",
         index.wallet()?.tokens().len()
     );
+    Ok(())
+}
+
+/// Takes the balance of `email` out of every coordinator that announced it
+/// leaves, into the account's wallet in the index, and says what came out and
+/// what is left. Nothing is asked for from the others.
+pub async fn rescue_tokens(
+    client: &NodeClient,
+    email: &str,
+    arguments: &AccountArguments,
+) -> anyhow::Result<()> {
+    // Loading the node list first takes in the newest changes to the
+    // coordinator list, which is where an announcement arrives.
+    let list = load_node_list(client, &arguments.nodes).await?;
+    let Some((_, coordinators)) = coordinator_of(&arguments.nodes)? else {
+        anyhow::bail!(
+            "leaving coordinators come from the list: give --coordinator with --coordinators"
+        );
+    };
+    if coordinators.leaving().is_empty() {
+        println!("no coordinator has announced that it leaves");
+        return Ok(());
+    }
+    let password = read_password()?;
+    let account = read_account(&arguments.account)?;
+    let session = Session {
+        client,
+        list: &list,
+        account: &account,
+        device: arguments.device.clone(),
+        lease: days_to_duration(arguments.days),
+        coordinators: Some(&coordinators),
+    };
+    let mut index = read_index(&arguments.index)?;
+    let now = unix_now();
+    let rescues =
+        rescue_into_wallet(&mut index, &session, &coordinators, email, &password, now).await?;
+    write_index(&arguments.index, &index)?;
+    for rescue in &rescues {
+        println!("{}", leaving_report::rescue_line(rescue, now));
+    }
+    println!("the wallet holds {} tokens", index.wallet()?.tokens().len());
     Ok(())
 }
 

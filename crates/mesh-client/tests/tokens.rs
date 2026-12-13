@@ -5,7 +5,7 @@ use std::time::Duration;
 use mesh_client::NodeClient;
 use mesh_client::account::Account;
 use mesh_client::sign_in::{auth_key, sign_up};
-use mesh_client::tokens::{TokenError, get_tokens, token_key};
+use mesh_client::tokens::{TokenError, balance, get_tokens, token_key};
 use mesh_coordinator::{CoordinatorData, CoordinatorSettings};
 use mesh_core::NodeId;
 use mesh_core::node_list::{CoordinatorList, ListedCoordinator};
@@ -49,6 +49,7 @@ async fn start() -> (TempDir, String, CoordinatorList, [u8; 32]) {
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: url.clone(),
+            leaving_at: None,
         }],
     };
     let settings = CoordinatorSettings {
@@ -172,6 +173,23 @@ async fn paid_tokens_come_out_of_the_balance() {
 
     assert_eq!(paid.unwrap().len(), 3);
     assert!(is_forbidden(&more));
+}
+
+#[tokio::test]
+async fn the_balance_is_told_only_to_whoever_signs_in() {
+    let (_data, coordinator, coordinators, auth) = start().await;
+    let client = NodeClient::new().unwrap();
+
+    let before = balance(&client, &coordinator, "ana@example.org", auth).await;
+    tokens_of(&coordinator, &coordinators, auth, TokenKind::Paid, 2)
+        .await
+        .unwrap();
+    let after = balance(&client, &coordinator, "ana@example.org", auth).await;
+    let wrong = balance(&client, &coordinator, "ana@example.org", [0; 32]).await;
+
+    assert_eq!(before.unwrap(), 3);
+    assert_eq!(after.unwrap(), 1);
+    assert!(matches!(wrong, Err(TokenError::WrongPassword)));
 }
 
 #[tokio::test]

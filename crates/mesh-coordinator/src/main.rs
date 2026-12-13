@@ -21,6 +21,11 @@
 //! mesh-coordinator --data ./data/b sign-list next.json --signed-by-others by-a.json > change.json
 //! mesh-coordinator --data ./data/a add-list-change change.json --starting-list coordinators.json
 //! ```
+//!
+//! A coordinator that is going to leave is announced first, in a version of
+//! the list that gives its entry `"leaving_at": <Unix seconds>`. Accounts
+//! that hold a balance there then take it out before that time, and the
+//! version that removes the coordinator comes after it.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

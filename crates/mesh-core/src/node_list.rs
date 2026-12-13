@@ -154,6 +154,15 @@ pub struct ListedCoordinator {
     /// Where clients reach the coordinator, such as
     /// `https://coordinator.example.org`.
     pub url: String,
+    /// When this coordinator leaves, in Unix seconds, once its leaving is
+    /// announced; `None` while it is not. The announcement is a new version
+    /// of the list signed like any other, and a later version without the
+    /// coordinator is the removal. Accounts that hold a balance here take it
+    /// before this time ([`CoordinatorList::leaving`]), since the balance
+    /// goes when the coordinator does. Left out of the signed bytes while
+    /// `None`, so lists that announce nothing are signed as they always were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaving_at: Option<u64>,
 }
 
 impl SignedBody for CoordinatorList {
@@ -291,6 +300,15 @@ impl CoordinatorList {
         distinct_keys.len() / 2 + 1
     }
 
+    /// The coordinators that announced they leave, each with the time they
+    /// leave at, in list order.
+    pub fn leaving(&self) -> Vec<(&ListedCoordinator, u64)> {
+        self.coordinators
+            .iter()
+            .filter_map(|coordinator| Some((coordinator, coordinator.leaving_at?)))
+            .collect()
+    }
+
     /// Whether the coordinator with `key` is on the list.
     pub fn contains(&self, key: &CoordinatorKey) -> bool {
         self.coordinators
@@ -336,6 +354,7 @@ mod tests {
                 .map(|key| ListedCoordinator {
                     key: CoordinatorKey(key.verifying_key().to_bytes()),
                     url: "https://coordinator.example.org".into(),
+                    leaving_at: None,
                 })
                 .collect(),
         }
@@ -553,6 +572,47 @@ mod tests {
                 signed: 0,
                 needed: 1
             })
+        );
+    }
+
+    #[test]
+    fn a_leaving_date_is_signed_with_the_list() {
+        let first = key(10);
+        let second = key(11);
+        let list = list_of(&[&first, &second]);
+        let mut announced = version(list.clone(), 2);
+        announced.coordinators[1].leaving_at = Some(5_000);
+        let signed = MultiSigned::sign(&[&first, &second], announced.clone());
+
+        // Both coordinators signed the announcement, so it is the next list.
+        assert_eq!(list.successor(&signed), Ok(announced.clone()));
+
+        // A date moved after signing breaks the signatures.
+        let mut moved = signed.clone();
+        moved.body.coordinators[1].leaving_at = Some(9_000);
+        assert!(matches!(
+            list.successor(&moved),
+            Err(TrustError::TooFewSignatures { .. })
+        ));
+
+        assert!(list.leaving().is_empty());
+        let leaving = announced.leaving();
+        assert_eq!(leaving.len(), 1);
+        assert_eq!(leaving[0].0, &announced.coordinators[1]);
+        assert_eq!(leaving[0].1, 5_000);
+    }
+
+    #[test]
+    fn a_list_that_announces_nothing_is_written_as_it_always_was() {
+        let list = list_of(&[&key(10)]);
+
+        let json = serde_json::to_string(&list).unwrap();
+
+        // The field is absent, and a list without it reads as not leaving.
+        assert!(!json.contains("leaving_at"));
+        assert_eq!(
+            serde_json::from_str::<CoordinatorList>(&json).unwrap(),
+            list
         );
     }
 }

@@ -147,6 +147,7 @@ mod tests {
                 .map(|key| ListedCoordinator {
                     key: CoordinatorKey(key.verifying_key().to_bytes()),
                     url: "https://coordinator.example.org".into(),
+                    leaving_at: None,
                 })
                 .collect(),
         }

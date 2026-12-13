@@ -26,6 +26,7 @@ async fn start_coordinator() -> (TempDir, String, CoordinatorList) {
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: url.clone(),
+            leaving_at: None,
         }],
     };
     let settings = CoordinatorSettings {

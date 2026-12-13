@@ -36,6 +36,7 @@ async fn start_coordinator(
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: url.clone(),
+            leaving_at: None,
         }],
     };
     prepare(&data, &starting).await;
@@ -58,6 +59,7 @@ fn with_another(starting: &CoordinatorList) -> CoordinatorList {
     next.coordinators.push(ListedCoordinator {
         key: CoordinatorKey([9; 32]),
         url: "https://second.example.org".into(),
+        leaving_at: None,
     });
     next
 }
@@ -139,6 +141,7 @@ async fn a_client_keeps_its_list_while_no_coordinator_answers() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey([1; 32]),
             url: dead_url.clone(),
+            leaving_at: None,
         }],
     };
 
@@ -178,6 +181,7 @@ async fn a_change_the_list_before_it_did_not_sign_is_refused() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey(honest.verifying_key().to_bytes()),
             url: "https://first.example.org".into(),
+            leaving_at: None,
         }],
     };
     // The thief replaces every coordinator with itself, signed by itself.
@@ -186,6 +190,7 @@ async fn a_change_the_list_before_it_did_not_sign_is_refused() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey(thief.verifying_key().to_bytes()),
             url: "https://thief.example.org".into(),
+            leaving_at: None,
         }],
     };
     let url = serve_changes(CoordinatorListChanges {
@@ -218,6 +223,7 @@ async fn kept_changes_the_starting_list_did_not_sign_are_ignored() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey(honest.verifying_key().to_bytes()),
             url: "https://first.example.org".into(),
+            leaving_at: None,
         }],
     };
     let takeover = CoordinatorList {
@@ -225,6 +231,7 @@ async fn kept_changes_the_starting_list_did_not_sign_are_ignored() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey(thief.verifying_key().to_bytes()),
             url: "https://thief.example.org".into(),
+            leaving_at: None,
         }],
     };
     let kept = tempfile::tempdir().unwrap();

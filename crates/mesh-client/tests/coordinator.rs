@@ -28,6 +28,7 @@ async fn start_coordinator() -> (TempDir, String, CoordinatorList) {
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: url.clone(),
+            leaving_at: None,
         }],
     };
     let settings = CoordinatorSettings {
@@ -95,6 +96,7 @@ async fn a_list_signed_by_an_unknown_coordinator_is_refused() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey([7; 32]),
             url: coordinator.clone(),
+            leaving_at: None,
         }],
     };
     let client = NodeClient::new().unwrap();
@@ -158,6 +160,7 @@ async fn without_a_kept_list_an_unreachable_coordinator_is_an_error() {
         coordinators: vec![ListedCoordinator {
             key: CoordinatorKey([7; 32]),
             url: down.clone(),
+            leaving_at: None,
         }],
     };
 
@@ -183,6 +186,7 @@ async fn a_list_older_than_the_kept_one_is_refused() {
     coordinators.coordinators.push(ListedCoordinator {
         key: CoordinatorKey(other_coordinator.verifying_key().to_bytes()),
         url: "https://other-coordinator.example.org".into(),
+        leaving_at: None,
     });
     let newer = NodeSnapshot {
         published_at: u64::from(u32::MAX),

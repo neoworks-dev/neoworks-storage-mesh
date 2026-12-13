@@ -24,7 +24,10 @@
 //! with a coordinator asks for the changes after the version it holds, checks
 //! that most of the coordinators before each one signed it, and keeps those in
 //! `mesh-coordinators.json` (`--kept-coordinators`), so `coordinators.json`
-//! never has to be replaced by hand.
+//! never has to be replaced by hand. A coordinator that announced it leaves
+//! is warned about each time; `mesh rescue-tokens` takes the account's
+//! balance there into the wallet in the last two weeks before it goes, so run
+//! it once a day.
 //!
 //! The newest node list accepted from a coordinator is kept in
 //! `mesh-node-list.json` (`--kept-node-list`). An older one is refused, and
@@ -61,6 +64,7 @@ use mesh_core::tokens::TokenKind;
 use crate::account_commands::AccountArguments;
 
 mod account_commands;
+mod leaving_report;
 
 #[derive(Parser)]
 struct Arguments {
@@ -155,6 +159,15 @@ enum Command {
         /// accept, instead of paid ones from the account's balance.
         #[arg(long)]
         allowance: bool,
+        #[command(flatten)]
+        account: AccountArguments,
+    },
+    /// Takes the account's tokens out of coordinators that announced they
+    /// leave, into the wallet, signing in with a password read from standard
+    /// input. Meant to run once a day from a timer: it only takes in the last
+    /// two weeks before a coordinator leaves, and says what is left.
+    RescueTokens {
+        email: String,
         #[command(flatten)]
         account: AccountArguments,
     },
@@ -265,6 +278,9 @@ async fn main() -> anyhow::Result<()> {
                 TokenKind::Paid
             };
             account_commands::take_tokens(&client, &email, count, kind, &account).await
+        }
+        Command::RescueTokens { email, account } => {
+            account_commands::rescue_tokens(&client, &email, &account).await
         }
         Command::Fetch {
             name,
@@ -405,6 +421,13 @@ async fn take_in_coordinator_changes(
         eprintln!(
             "the coordinator list stays at version {}: {problem}",
             updated.list.version
+        );
+    }
+    let now = unix_now();
+    for (coordinator, leaves_at) in updated.list.leaving() {
+        eprintln!(
+            "{}",
+            leaving_report::warning(&coordinator.url, leaves_at, now)
         );
     }
     Ok(())

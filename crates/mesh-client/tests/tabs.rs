@@ -53,6 +53,7 @@ async fn start_with_account() -> (
         coordinators: vec![ListedCoordinator {
             key: data.public_key(),
             url: coordinator.clone(),
+            leaving_at: None,
         }],
     };
     // Fast rounds, so the nodes are measured, listed and priced at once.

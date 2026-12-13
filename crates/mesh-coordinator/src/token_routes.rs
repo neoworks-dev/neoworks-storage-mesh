@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use mesh_core::NodeId;
 use mesh_core::signed::Signed;
 use mesh_core::tokens::{
-    ISSUE_ROUTE, IssueRequest, IssueResponse, MAX_ISSUE_PER_REQUEST, MICROTOKENS_PER_TOKEN,
-    MONTH_SECONDS, MONTH_TOKEN_KEY_ROUTE, SPEND_ROUTE, SpendRequest, SpendResponse,
-    TOKEN_KEY_ROUTE, TokenKey, TokenKind, month_of,
+    BALANCE_ROUTE, BalanceRequest, BalanceResponse, ISSUE_ROUTE, IssueRequest, IssueResponse,
+    MAX_ISSUE_PER_REQUEST, MICROTOKENS_PER_TOKEN, MONTH_SECONDS, MONTH_TOKEN_KEY_ROUTE,
+    SPEND_ROUTE, SpendRequest, SpendResponse, TOKEN_KEY_ROUTE, TokenKey, TokenKind, month_of,
 };
 
 use crate::clock::unix_now;
@@ -27,6 +27,7 @@ pub fn routes() -> Router<Coordinator> {
         .route(TOKEN_KEY_ROUTE, get(current_key))
         .route(MONTH_TOKEN_KEY_ROUTE, get(month_key))
         .route(ISSUE_ROUTE, post(issue))
+        .route(BALANCE_ROUTE, post(balance))
         .route(SPEND_ROUTE, post(spend))
 }
 
@@ -113,6 +114,32 @@ async fn issue(
             (StatusCode::BAD_REQUEST, error.to_string()).into_response()
         }
         Err(error) => internal_error(error),
+    }
+}
+
+/// `POST /tokens/balance`: the paid tokens a signed-in account can still
+/// take. Accounts ask before a coordinator that announced its leaving goes,
+/// to know what to take out of it.
+async fn balance(
+    State(coordinator): State<Coordinator>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Json(request): Json<BalanceRequest>,
+) -> Response {
+    // The balance says how much an account paid, so it is only for whoever
+    // knows the password; it counts toward the sign-in limits like any guess.
+    let checked = check_sign_in(
+        &coordinator,
+        address.ip(),
+        &request.email,
+        &request.auth_key,
+    )
+    .await;
+    if let Err(refusal) = checked {
+        return refusal.into_response();
+    }
+    match coordinator.tokens.balance(&request.email).await {
+        Ok(tokens) => Json(BalanceResponse { tokens }).into_response(),
+        Err(error) => internal_error(error.into()),
     }
 }
 
