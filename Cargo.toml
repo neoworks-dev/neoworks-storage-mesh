@@ -8,6 +8,15 @@ license = "Apache-2.0"
 rust-version = "1.85"
 repository = "https://github.com/neoworks-dev/neoworks-storage-mesh"
 
+# Every signature a node checks is a few milliseconds unoptimized, and
+# coordinators write signed pointers to nodes every publish interval, which
+# tests set to 100 ms. The curve code is built optimized even in debug builds
+# so that tests with several coordinators do not spend their time on it.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
 [workspace.dependencies]
 mesh-client = { path = "crates/mesh-client" }
 mesh-coordinator = { path = "crates/mesh-coordinator" }

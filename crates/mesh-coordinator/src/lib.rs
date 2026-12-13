@@ -22,7 +22,10 @@
 //! allowance tokens each month, which only the coordinator's own nodes take,
 //! and paid ones out of their balance. The coordinator keeps the list of
 //! spent ones, and pays what a node was paid to its operator's balance over
-//! the month, for as long as the node stays up. An account that stops taking
+//! the month, for as long as the node stays up. With every snapshot it files
+//! its token keys in the mesh as a signed pointer under its own key
+//! ([`token_key_pointer`]), so its tokens can be checked while it is offline.
+//! An account that stops taking
 //! tokens gets warned by email before its data expires. Accounts also file
 //! their mailbox key here, so others can look it up by email. Web pages,
 //! which can't call plain-HTTP nodes, reach nodes through the coordinator's
@@ -55,6 +58,7 @@ mod sign_in_limits;
 mod sign_in_routes;
 mod speed_test;
 mod token_issuer;
+mod token_key_pointer;
 mod token_routes;
 
 pub use coordinator_key::CoordinatorKeyError;
@@ -87,6 +91,7 @@ use crate::repairs::Repairer;
 use crate::routes::Coordinator;
 use crate::sign_in_limits::FailedSignIns;
 use crate::token_issuer::TokenIssuer;
+use crate::token_key_pointer::TokenKeyPublisher;
 
 /// How long the coordinator waits for a node to answer a check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -228,6 +233,11 @@ pub async fn serve(
         coordinators: chunk_owners.clone(),
         unreachable_since: Mutex::new(HashMap::new()),
     };
+    let token_keys = TokenKeyPublisher {
+        client: NodeClient::new().map_err(std::io::Error::other)?,
+        tokens: tokens.clone(),
+        key: data.key.clone(),
+    };
     let coordinator = Coordinator {
         registry: registry.clone(),
         earnings: earnings.clone(),
@@ -262,6 +272,6 @@ pub async fn serve(
         () = earnings::pay_out_forever(earnings, registry.clone(), audits.clone(), tokens.clone(), settings.clone()) => Ok(()),
         () = expiry_warnings::warn_forever(data.warnings, tokens, settings.clone()) => Ok(()),
         () = price_book::price_forever(data.prices, data.key.clone(), latest.clone(), prices, settings.clone()) => Ok(()),
-        () = publish::publish_forever(registry, measurements, earnings_for_publish, audits, data.key, latest, settings) => Ok(()),
+        () = publish::publish_forever(registry, measurements, earnings_for_publish, audits, latest, token_keys, settings) => Ok(()),
     }
 }

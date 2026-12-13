@@ -49,7 +49,7 @@ use crate::chunk_book::{BookedChunk, ChunkBook};
 use crate::clock::unix_now;
 use crate::earnings::Earnings;
 use crate::price_book::LatestPrices;
-use crate::publish::LatestSnapshot;
+use crate::publish::{LatestSnapshot, own_node_list};
 use crate::registry::Registry;
 use crate::settings::CoordinatorSettings;
 use crate::token_issuer::TokenIssuer;
@@ -238,19 +238,10 @@ impl Repairer {
         let Some(snapshot) = self.latest.read().await.clone() else {
             return Ok(None);
         };
-        // Checking the snapshot looks at keys only, so this list of just
-        // this coordinator needs no URL.
-        let own = CoordinatorList {
-            version: 0,
-            coordinators: vec![ListedCoordinator {
-                key: self.own_key,
-                url: String::new(),
-            }],
-        };
         // The coordinator signed it itself, so this only fails if the key
         // changed under it; then there is nothing to place on until the next
         // snapshot.
-        let Ok(mut list) = NodeList::from_snapshot(&snapshot, &own) else {
+        let Some(mut list) = own_node_list(&snapshot, self.own_key) else {
             return Ok(None);
         };
         // The snapshot can be an hour old; whether a node is down is known

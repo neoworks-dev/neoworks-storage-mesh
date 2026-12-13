@@ -11,6 +11,7 @@
 //! list is deleted once its tokens can no longer be spent.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use blind_rsa_signatures::{
     BlindMessage, DefaultRng, KeyPairSha384PSSRandomized, PublicKeySha384PSSRandomized,
@@ -27,7 +28,7 @@ const KEY_BITS: usize = 2048;
 
 /// Token keys, balances, issued counts and spent tokens.
 pub struct TokenIssuer {
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
     /// This coordinator's key, which the tokens it signs name as their
     /// issuer.
     issuer: CoordinatorKey,
@@ -91,7 +92,7 @@ impl TokenIssuer {
              );",
         )?;
         Ok(TokenIssuer {
-            connection: Mutex::new(connection),
+            connection: Arc::new(Mutex::new(connection)),
             issuer,
         })
     }
@@ -99,9 +100,32 @@ impl TokenIssuer {
     /// The public key of `month` and `kind` in DER, made the first time it is
     /// asked for.
     pub async fn public_key(&self, month: u64, kind: TokenKind) -> Result<Vec<u8>, IssueError> {
-        let connection = self.connection.lock().await;
-        let (_, public_key) = key_of(&connection, month, kind)?;
+        let connection = self.connection.clone().lock_owned().await;
+        // Making a 2048-bit RSA key takes long enough, seconds in a debug
+        // build, to stall every other task on the thread, such as the checks
+        // that nodes answer, so it runs where blocking is allowed.
+        let made = tokio::task::spawn_blocking(move || key_of(&connection, month, kind)).await;
+        let (_, public_key) = made.map_err(|error| IssueError::Key(error.to_string()))??;
         Ok(public_key)
+    }
+
+    /// The public key of `month` and `kind` in DER if it was made already,
+    /// and never makes one. This is how the keys of a month that is over are
+    /// read: asking for such a month must not create a key that could sign
+    /// tokens nobody can spend.
+    pub async fn existing_public_key(
+        &self,
+        month: u64,
+        kind: TokenKind,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let connection = self.connection.lock().await;
+        connection
+            .query_row(
+                "SELECT public_key FROM token_key WHERE month = ?1 AND kind = ?2",
+                params![month, kind.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     /// Adds `tokens` to the balance of `email`, for tokens bought or earned.
@@ -380,6 +404,21 @@ mod tests {
         token.issuer = CoordinatorKey([2; 32]);
 
         assert_eq!(issuer.spend(&token, 7).await.unwrap(), Spent::Invalid);
+    }
+
+    #[tokio::test]
+    async fn reading_an_existing_key_never_makes_one() {
+        let (_directory, issuer) = issuer();
+
+        let before = issuer.existing_public_key(7, TokenKind::Paid).await;
+        let made = issuer.public_key(7, TokenKind::Paid).await.unwrap();
+        let after = issuer.existing_public_key(7, TokenKind::Paid).await;
+
+        assert_eq!(before.unwrap(), None);
+        assert_eq!(after.unwrap(), Some(made));
+        // Allowance has no key of this month, though paid does.
+        let other_kind = issuer.existing_public_key(7, TokenKind::Allowance).await;
+        assert_eq!(other_kind.unwrap(), None);
     }
 
     #[tokio::test]

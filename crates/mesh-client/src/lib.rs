@@ -36,6 +36,9 @@
 //! found by a hash of the recipient's key and the week. A device that saves
 //! tells the account's other devices that way ([`change_notices`]).
 //!
+//! A coordinator files its token keys in the mesh the same way, so that
+//! tokens can be checked while it is offline ([`token_keys`]).
+//!
 //! A new device signs in with an email and password, which lead it to the
 //! account's secret, locked in a pointer in the mesh ([`sign_in_bundle`]).
 
@@ -67,6 +70,7 @@ pub mod sign_in;
 pub mod sign_in_bundle;
 pub mod tab_renewal;
 pub mod tabs;
+pub mod token_keys;
 pub mod tokens;
 mod upload;
 pub mod version_graph;

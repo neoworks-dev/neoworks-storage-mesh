@@ -25,7 +25,8 @@
 //! A token is valid in its month and the next, so tokens bought near the end
 //! of a month are not lost. A month's public key is signed with the
 //! coordinator's Ed25519 key, so devices and nodes check it against the
-//! coordinator list like the node list.
+//! coordinator list like the node list. The coordinator also files its keys
+//! in the mesh ([`TokenKeySet`]), where they can be read while it is offline.
 //!
 //! - `GET /tokens/key/{kind}` returns the current month's signed [`TokenKey`]
 //!   of that kind.
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
 use crate::node_list::CoordinatorKey;
-use crate::signed::SignedBody;
+use crate::signed::{Signed, SignedBody};
 
 /// The route of the current month's token key of a kind, in the router
 /// syntax of `axum`.
@@ -107,6 +108,31 @@ pub struct TokenKey {
 
 impl SignedBody for TokenKey {
     const CONTEXT: &'static str = "neoworks-mesh token key v2";
+}
+
+/// The token keys a coordinator keeps in the mesh, so that its tokens can be
+/// checked while its server is offline.
+///
+/// A coordinator files this as the target of a signed pointer under its own
+/// key ([`crate::pointer`]), as plain JSON: the keys are public, so there is
+/// nothing to hide. It holds this month's key of each kind and, when it
+/// exists, last month's, which is as long as a token stays valid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenKeySet {
+    pub keys: Vec<Signed<TokenKey>>,
+}
+
+impl TokenKeySet {
+    /// The keys whose signature holds and was made by `issuer`. A pointer
+    /// filed under one coordinator's key says nothing about another's, so
+    /// keys signed by anyone else are left out rather than trusted.
+    pub fn keys_signed_by(&self, issuer: &CoordinatorKey) -> Vec<TokenKey> {
+        self.keys
+            .iter()
+            .filter(|key| key.signer == issuer.0 && key.verify().is_ok())
+            .map(|key| key.body.clone())
+            .collect()
+    }
 }
 
 /// Asks for tokens, as a signed-in account.
@@ -184,4 +210,50 @@ impl SignedBody for SpendRequest {
 pub struct SpendResponse {
     /// `true` when this request spent it, `false` when it was spent before.
     pub spent_now: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signed::SigningKey;
+
+    fn key_of(signer: &SigningKey, month: u64) -> Signed<TokenKey> {
+        let body = TokenKey {
+            month,
+            kind: TokenKind::Paid,
+            public_key: vec![month as u8; 4],
+        };
+        Signed::sign(signer, body)
+    }
+
+    fn issuer_of(signer: &SigningKey) -> CoordinatorKey {
+        CoordinatorKey(signer.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn only_keys_the_issuer_signed_are_kept() {
+        let issuer = SigningKey::from_bytes(&[1; 32]);
+        let stranger = SigningKey::from_bytes(&[2; 32]);
+        let set = TokenKeySet {
+            keys: vec![key_of(&issuer, 7), key_of(&stranger, 8)],
+        };
+
+        let kept = set.keys_signed_by(&issuer_of(&issuer));
+
+        assert_eq!(kept, vec![key_of(&issuer, 7).body]);
+    }
+
+    #[test]
+    fn a_key_whose_signature_does_not_hold_is_dropped() {
+        let issuer = SigningKey::from_bytes(&[1; 32]);
+        let mut forged = key_of(&issuer, 7);
+        forged.body.public_key = vec![9; 4];
+        let set = TokenKeySet {
+            keys: vec![forged, key_of(&issuer, 6)],
+        };
+
+        let kept = set.keys_signed_by(&issuer_of(&issuer));
+
+        assert_eq!(kept, vec![key_of(&issuer, 6).body]);
+    }
 }

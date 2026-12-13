@@ -10,16 +10,20 @@
 
 use std::sync::Arc;
 
-use mesh_core::node_list::{ListedNode, NodeSnapshot};
+use mesh_client::NodeList;
+use mesh_core::node_list::{
+    CoordinatorKey, CoordinatorList, ListedCoordinator, ListedNode, NodeSnapshot,
+};
 use mesh_core::signed::{Signed, SigningKey};
 use tokio::sync::RwLock;
 
 use crate::audit_log::AuditLog;
-use crate::clock::unix_now;
+use crate::clock::{unix_millis, unix_now};
 use crate::earnings::Earnings;
 use crate::measurements::Measurements;
 use crate::registry::Registry;
 use crate::settings::CoordinatorSettings;
+use crate::token_key_pointer::TokenKeyPublisher;
 
 /// The newest published snapshot, or `None` before the first.
 pub type LatestSnapshot = RwLock<Option<Signed<NodeSnapshot>>>;
@@ -70,6 +74,21 @@ pub async fn snapshot(
     Ok(Signed::sign(key, body))
 }
 
+/// The nodes of a snapshot this coordinator signed with `own_key`, or `None`
+/// when it was signed by another key.
+pub fn own_node_list(snapshot: &Signed<NodeSnapshot>, own_key: CoordinatorKey) -> Option<NodeList> {
+    // Checking the snapshot looks at keys only, so this list of just this
+    // coordinator needs no URL.
+    let own = CoordinatorList {
+        version: 0,
+        coordinators: vec![ListedCoordinator {
+            key: own_key,
+            url: String::new(),
+        }],
+    };
+    NodeList::from_snapshot(snapshot, &own).ok()
+}
+
 /// The key operator ids are made with, derived from the coordinator's own.
 fn operator_id_key(key: &SigningKey) -> [u8; 32] {
     blake3::derive_key("neoworks-mesh operator id key v1", &key.to_bytes())
@@ -83,16 +102,20 @@ fn operator_id(key: &[u8; 32], email: &str) -> String {
     hex::encode(&blake3::keyed_hash(key, email.as_bytes()).as_bytes()[..16])
 }
 
-/// Publishes a new snapshot into `latest` each publish interval, forever.
+/// Publishes a new snapshot into `latest` each publish interval, forever, and
+/// files the token keys on the nodes it lists. Snapshots are signed with the
+/// key `token_keys` holds, the coordinator's.
 pub async fn publish_forever(
     registry: Arc<Registry>,
     measurements: Arc<Measurements>,
     earnings: Arc<Earnings>,
     audits: Arc<AuditLog>,
-    key: SigningKey,
     latest: Arc<LatestSnapshot>,
+    token_keys: TokenKeyPublisher,
     settings: CoordinatorSettings,
 ) {
+    let key = &token_keys.key;
+    let own_key = CoordinatorKey(key.verifying_key().to_bytes());
     let mut timer = tokio::time::interval(settings.publish_interval);
     loop {
         timer.tick().await;
@@ -101,15 +124,30 @@ pub async fn publish_forever(
             &measurements,
             &earnings,
             &audits,
-            &key,
+            key,
             &settings,
             unix_now(),
         )
         .await;
         // A failed round keeps the last snapshot served until the next tick.
-        match made {
-            Ok(snapshot) => *latest.write().await = Some(snapshot),
-            Err(error) => eprintln!("publish: {error}"),
+        let snapshot = match made {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("publish: {error}");
+                continue;
+            }
+        };
+        let Some(list) = own_node_list(&snapshot, own_key) else {
+            eprintln!("publish: the snapshot does not verify against this coordinator's key");
+            continue;
+        };
+        *latest.write().await = Some(snapshot);
+        // The keys go onto the nodes the new snapshot lists. A failed write
+        // is tried again with the next snapshot; the pointer's month-long
+        // lease leaves time for that.
+        let now = unix_now();
+        if let Err(error) = token_keys.publish(&list, now, unix_millis()).await {
+            eprintln!("publish: token keys: {error}");
         }
     }
 }
