@@ -6,7 +6,9 @@
 //! account's secret: one entry per file, named by the file's name, with its
 //! manifest and when its leases need renewing, one entry per collection
 //! with that collection's own keys, and one saying where the sign-in bundle
-//! is ([`sign_in_bundle`](crate::sign_in_bundle)). A new device holding only
+//! is ([`sign_in_bundle`](crate::sign_in_bundle)) and one per email holding the
+//! signed record of the account's mailbox key
+//! ([`email_records`](crate::email_records)). A new device holding only
 //! the account's secret reads the account's pointer, then the index, then
 //! any file or collection.
 //!
@@ -29,6 +31,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use mesh_core::node_list::CoordinatorList;
+use mesh_core::pointer::Pointer;
+use mesh_core::sign_in::normalize_email;
 use mesh_core::tokens::{MONTH_SECONDS, Token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +50,7 @@ use crate::commits::{FetchCommitError, PublishHeadError, ReadHeadError};
 use crate::manifest::Manifest;
 use crate::node_client::NodeClient;
 use crate::node_list::NodeList;
+use crate::pointers::write_pointer;
 use crate::sign_in_bundle::{BundleError, BundlePlace, store_bundle};
 use crate::tab_renewal::{NodePrices, pieces_by_node, renew_through_tabs};
 use crate::upload::UploadError;
@@ -68,6 +73,9 @@ pub const FIELD_TOKEN: u32 = 5;
 /// The field of the sign-in entry holding where the account's sign-in
 /// bundle is, as [`BundlePlace::to_hex`] writes it.
 pub const FIELD_SIGN_IN_PLACE: u32 = 6;
+/// The field of an email's entry holding the signed record of the account's
+/// mailbox key, as a [`Pointer`].
+pub const FIELD_EMAIL_RECORD: u32 = 7;
 
 /// What the names of entries that are not files start with. No file name
 /// holds a NUL byte on any system, so they can never share an entry with a
@@ -80,6 +88,9 @@ const TOKEN_PREFIX: &str = "\0token/";
 /// The entry that says where the account's sign-in bundle is, so that any
 /// device can renew it without knowing the password.
 const SIGN_IN_ENTRY: &str = "\0sign-in";
+/// What the names of the entries holding mailbox key records start with,
+/// followed by the email.
+const EMAIL_RECORD_PREFIX: &str = "\0email-record/";
 
 /// One file in the index.
 #[derive(Clone)]
@@ -291,6 +302,40 @@ impl Index {
         self.save(session, changes).await
     }
 
+    /// The signed records of the account's mailbox key, by email, as the
+    /// coordinators that signed them handed them out.
+    pub fn email_records(&self) -> Result<BTreeMap<String, Pointer>, IndexError> {
+        let mut records = BTreeMap::new();
+        for (name, fields) in self.entries()? {
+            let Some(email) = name.strip_prefix(EMAIL_RECORD_PREFIX) else {
+                continue;
+            };
+            let record = fields
+                .get(&FIELD_EMAIL_RECORD)
+                .and_then(|record| serde_json::from_value(record.clone()).ok())
+                .ok_or_else(|| IndexError::Damaged(name.clone()))?;
+            records.insert(email.to_string(), record);
+        }
+        Ok(records)
+    }
+
+    /// Records `record`, a coordinator's signed record of the account's
+    /// mailbox key for `email`, replacing any earlier one, and saves the
+    /// index. Renewing the index then stores the record again, which keeps
+    /// it on nodes, from any device.
+    pub async fn keep_email_record(
+        &mut self,
+        session: &Session<'_>,
+        email: &str,
+        record: &Pointer,
+    ) -> Result<(), IndexError> {
+        // A pointer is plain integers and bytes, which always serialize.
+        let value = serde_json::to_value(record).expect("a pointer serializes");
+        let entry = format!("{EMAIL_RECORD_PREFIX}{}", normalize_email(email));
+        let changes = vec![set(&entry, FIELD_EMAIL_RECORD, value)];
+        self.save(session, changes).await
+    }
+
     /// The tokens in the account's wallet.
     pub fn wallet(&self) -> Result<Wallet, IndexError> {
         let mut tokens = Vec::new();
@@ -325,8 +370,9 @@ impl Index {
     }
 
     /// Renews everything the account keeps for `session.lease`: every file's
-    /// pieces, the index's own commits, and its pointer, and the sign-in
-    /// bundle. Files whose pieces all held get the new renewal date.
+    /// pieces, the index's own commits, and its pointer, the sign-in bundle
+    /// and the mailbox key records. Files whose pieces all held get the new
+    /// renewal date.
     ///
     /// All pieces go out in one request per node, however many files there
     /// are. The index's commits are renewed with them; letting those expire
@@ -444,13 +490,32 @@ impl Index {
             )
             .await?;
         }
+        let email_records_renewed = self.renew_email_records(session).await?;
         Ok(IndexRenewal {
             pieces_renewed: renewal.renewed.len(),
             pieces_not_renewed: renewal.not_renewed.len(),
             at_risk,
             collections_renewed,
             unknown_collections,
+            email_records_renewed,
         })
+    }
+
+    /// Stores the account's mailbox key records on nodes again, which
+    /// extends their leases without any key, and returns how many were
+    /// stored.
+    ///
+    /// A record another device has since replaced is refused by the nodes,
+    /// which is no reason to fail the renewal of everything else.
+    async fn renew_email_records(&self, session: &Session<'_>) -> Result<usize, IndexError> {
+        let mut renewed = 0;
+        for (email, record) in self.email_records()? {
+            match write_pointer(session.client, session.list, &record, session.lease).await {
+                Ok(_) => renewed += 1,
+                Err(error) => eprintln!("renewing the mailbox key record of {email}: {error}"),
+            }
+        }
+        Ok(renewed)
     }
 
     /// Renews the pieces of `manifests` on the nodes `renewal` found to
@@ -552,6 +617,8 @@ pub struct IndexRenewal {
     /// Collections handed in whose keys the index doesn't hold, which were
     /// not renewed.
     pub unknown_collections: Vec<String>,
+    /// How many of the account's mailbox key records were stored again.
+    pub email_records_renewed: usize,
 }
 
 /// Whether every chunk of `manifest` has enough renewed pieces to rebuild it.

@@ -11,9 +11,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mesh_client::NodeClient;
 use mesh_core::NodeId;
 use mesh_core::earnings::{OPERATOR_ROUTE, OperatorClaim};
-use mesh_core::node_list::{CoordinatorList, NodeRecord};
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList, NodeRecord};
 use mesh_core::prices::PRICES_ROUTE;
 use mesh_core::protocol::{NODE_LIST_ROUTE, REGISTER_ROUTE};
 use mesh_core::signed::{Signed, SigningKey};
@@ -25,6 +26,7 @@ use crate::chunk_routes;
 use crate::clock::unix_now;
 use crate::earnings::{Earnings, Linked};
 use crate::gateway;
+use crate::lookup_limits::LookupLimits;
 use crate::mailbox_key_routes;
 use crate::mailbox_keys::MailboxKeys;
 use crate::price_book::LatestPrices;
@@ -47,7 +49,14 @@ pub struct Coordinator {
     /// only the chunks it is a keeper of.
     pub chunk_owners: Option<Arc<CoordinatorList>>,
     pub failed_sign_ins: Arc<Mutex<FailedSignIns>>,
+    pub lookup_limits: Arc<Mutex<LookupLimits>>,
     pub mailbox_keys: Arc<MailboxKeys>,
+    /// Reads mailbox key records from nodes.
+    pub node_client: NodeClient,
+    /// The coordinators whose mailbox key records are believed, besides this
+    /// one: those that left the list recently, as the setting
+    /// `former_coordinators` names them.
+    pub former_coordinators: Arc<Vec<CoordinatorKey>>,
     pub tokens: Arc<TokenIssuer>,
     /// The coordinator's key, which signs token keys and mailbox keys.
     pub key: SigningKey,

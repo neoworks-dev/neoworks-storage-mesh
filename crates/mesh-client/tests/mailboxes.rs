@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mesh_client::NodeClient;
 use mesh_client::account::Account;
+use mesh_client::email_records::listed_keys;
 use mesh_client::mailboxes::{
     Received, look_up_key, mailbox_public_key, publish_key, receive, send, send_to_contact,
 };
@@ -208,9 +209,10 @@ async fn mailbox_keys_are_found_by_email_and_unknown_emails_look_alike() {
         .await
         .unwrap();
 
-    let found = look_up_key(&client, &coordinator, &coordinators, "Ana@Example.org").await;
+    let trusted = listed_keys(&coordinators);
+    let found = look_up_key(&client, &coordinator, &trusted, "Ana@Example.org", now()).await;
     assert_eq!(found.unwrap(), ana_key);
-    let made_up = look_up_key(&client, &coordinator, &coordinators, "bob+x@example.org").await;
+    let made_up = look_up_key(&client, &coordinator, &trusted, "bob+x@example.org", now()).await;
     assert_ne!(made_up.unwrap(), ana_key);
     let wrong = publish_key(&client, &coordinator, "ana@example.org", [0; 32], [1; 32]).await;
     assert!(wrong.is_err());

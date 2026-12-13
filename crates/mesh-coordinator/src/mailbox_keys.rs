@@ -1,8 +1,11 @@
 //! Mailbox keys by email, in `<data>/mailbox_keys.sqlite3`, so people can
 //! find each other's mailbox (`mesh_core::mailbox`).
 //!
-//! An account files its X25519 public key after signing in; anyone can look
-//! a key up by email. An email without a key gets a made-up one, derived from
+//! An account files its X25519 public key after signing in, and gets back the
+//! record this coordinator signs for it, which its devices keep in the mesh
+//! ([`crate::mailbox_key_routes`]). What is kept here is only what this
+//! coordinator signs for when the mesh holds no record, and no other
+//! coordinator relies on it. An email without a key gets a made-up one, derived from
 //! a secret of the coordinator's, that is a real X25519 public key like any
 //! other: answering "no key" would tell anyone which emails have accounts,
 //! which sign-in takes care never to reveal.

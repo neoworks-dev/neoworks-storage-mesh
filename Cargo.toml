@@ -22,7 +22,11 @@ blake3 = "1"
 blind-rsa-signatures = "0.19"
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "3"
+# The curve arithmetic under `ed25519-dalek`, for blinding public keys.
+curve25519-dalek = { version = "5", default-features = false }
+# `hazmat` lets a key sign with a blinded secret scalar (`mesh_core::blinded_key`);
+# `digest` gives the SHA-512 that Ed25519 signatures are made with.
+ed25519-dalek = { version = "3", features = ["hazmat", "digest"] }
 fastcdc = { version = "5", features = ["tokio"] }
 futures = "0.3"
 getrandom = "0.4"

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use mesh_core::NodeId;
-use mesh_core::node_list::CoordinatorList;
+use mesh_core::node_list::{CoordinatorKey, CoordinatorList};
 
 /// How a coordinator runs.
 #[derive(Clone, Debug)]
@@ -52,6 +52,10 @@ pub struct CoordinatorSettings {
     /// the second keeper of only while the first is unreachable. `None` keeps
     /// and repairs every chunk, as the only coordinator does.
     pub coordinators: Option<CoordinatorList>,
+    /// Coordinators that left the list recently. The mailbox key records
+    /// they signed stay valid until they expire
+    /// (`mesh_core::email_record`), so lookups here keep reading them.
+    pub former_coordinators: Vec<CoordinatorKey>,
     /// How often every node is challenged for the coordinator's audit piece.
     pub audit_interval: Duration,
     /// DB-IP's "IP to City Lite" CSV, which nodes are located in
@@ -100,6 +104,7 @@ impl Default for CoordinatorSettings {
             repair_interval: Duration::from_secs(5 * 60),
             repair_delay: Duration::from_secs(60 * 60),
             coordinators: None,
+            former_coordinators: Vec::new(),
             audit_interval: Duration::from_secs(60 * 60),
             city_csv: None,
             asn_tsv: None,

@@ -24,7 +24,9 @@
 //! spent ones, and pays what a node was paid to its operator's balance over
 //! the month, for as long as the node stays up. An account that stops taking
 //! tokens gets warned by email before its data expires. Accounts also file
-//! their mailbox key here, so others can look it up by email. Web pages,
+//! their mailbox key here and get a signed record of it back, which their
+//! devices keep in the mesh; any coordinator then finds it there when others
+//! look the key up by email ([`mailbox_key_routes`]). Web pages,
 //! which can't call plain-HTTP nodes, reach nodes through the coordinator's
 //! HTTPS gateway ([`gateway`]). The
 //! `mesh-coordinator` binary runs one; tests start coordinators in-process
@@ -41,6 +43,7 @@ mod earnings;
 mod expiry_warnings;
 mod gateway;
 mod locate;
+mod lookup_limits;
 mod mailbox_key_routes;
 mod mailbox_keys;
 mod measurements;
@@ -79,6 +82,7 @@ use crate::chunk_book::ChunkBook;
 use crate::earnings::Earnings;
 use crate::expiry_warnings::ExpiryWarnings;
 use crate::locate::Locator;
+use crate::lookup_limits::LookupLimits;
 use crate::mailbox_keys::MailboxKeys;
 use crate::measurements::Measurements;
 use crate::price_book::PriceBook;
@@ -216,8 +220,9 @@ pub async fn serve(
     let prices = Arc::new(RwLock::new(None));
     let chunks = Arc::new(data.chunks);
     let chunk_owners = settings.coordinators.clone().map(Arc::new);
+    let node_client = NodeClient::new().map_err(std::io::Error::other)?;
     let repairer = Repairer {
-        client: NodeClient::new().map_err(std::io::Error::other)?,
+        client: node_client.clone(),
         registry: registry.clone(),
         chunks: chunks.clone(),
         earnings: earnings.clone(),
@@ -235,7 +240,10 @@ pub async fn serve(
         chunks,
         chunk_owners,
         failed_sign_ins: Arc::new(Mutex::new(FailedSignIns::new())),
+        lookup_limits: Arc::new(Mutex::new(LookupLimits::new())),
         mailbox_keys: Arc::new(data.mailbox_keys),
+        node_client,
+        former_coordinators: Arc::new(settings.former_coordinators.clone()),
         tokens: tokens.clone(),
         key: data.key.clone(),
         latest: latest.clone(),

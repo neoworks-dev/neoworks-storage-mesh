@@ -139,17 +139,23 @@ impl Failures {
 
 /// The email and the address that a sign-in is counted against.
 fn counted(email: &str, address: IpAddr) -> [Counted; 2] {
-    let address = match address.to_canonical() {
+    [
+        Counted::Email(normalize_email(email)),
+        Counted::Address(counted_address(address)),
+    ]
+}
+
+/// The address requests are counted against: an IPv4 address as it is, and
+/// an IPv6 address as its /64 network, which one subscriber usually holds
+/// whole.
+pub(crate) fn counted_address(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
         IpAddr::V4(address) => IpAddr::V4(address),
         IpAddr::V6(address) => {
             let network = address.to_bits() & !u128::from(u64::MAX);
             IpAddr::V6(Ipv6Addr::from_bits(network))
         }
-    };
-    [
-        Counted::Email(normalize_email(email)),
-        Counted::Address(address),
-    ]
+    }
 }
 
 #[cfg(test)]

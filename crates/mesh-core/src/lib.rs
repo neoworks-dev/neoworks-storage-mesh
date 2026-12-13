@@ -4,12 +4,14 @@
 //! crate, so it holds exactly what they have to agree on: how pieces and nodes
 //! are addressed, how a chunk is cut into pieces, how a node proves it holds
 //! a piece, what a signed pointer is, what the signed node list holds, what
-//! storage costs, how mailboxes are addressed, and what the requests between
-//! them look like.
+//! storage costs, how mailboxes are addressed, how a mailbox key is found by
+//! email, and what the requests between them look like.
 
+pub mod blinded_key;
 mod canonical_hex;
 pub mod chunk_registry;
 pub mod earnings;
+pub mod email_record;
 pub mod gateway;
 pub mod layout;
 pub mod mailbox;

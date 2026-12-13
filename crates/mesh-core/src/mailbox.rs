@@ -26,8 +26,9 @@
 //! contact mailbox from each sending address, counting an IPv6 /64 as one
 //! address.
 //!
-//! People find each other's mailbox key by email at a coordinator, which
-//! signs what it answers ([`MailboxKey`]).
+//! People find each other's mailbox key by email: a coordinator signs a
+//! record linking the two, which is kept in the mesh where any coordinator
+//! or device finds it ([`crate::email_record`]).
 //!
 //! A node answers:
 //!
@@ -44,15 +45,18 @@
 //!
 //! A coordinator answers:
 //!
-//! - `PUT /mailbox-keys` with a [`PublishMailboxKey`] files a signed-in
-//!   account's mailbox key under its email.
-//! - `GET /mailbox-keys?email=E` returns a [`MailboxKey`] signed with the
-//!   coordinator's key. An email without a key gets a made-up one that looks
-//!   like any other, so the answer does not tell which emails have accounts.
+//! - `PUT /mailbox-keys` with a [`PublishMailboxKey`] checks the sign-in and
+//!   answers with the [`Pointer`](crate::pointer::Pointer) holding the
+//!   signed record, which the device stores on nodes.
+//! - `GET /mailbox-keys?email=E` returns the newest valid record it finds in
+//!   the mesh, or else one it signs itself, as a pointer. An email without a
+//!   key gets a record for a made-up key that looks like any other, so the
+//!   answer does not tell which emails have accounts. The answer is checked
+//!   by the asker; the coordinator that gave it is not trusted for it.
+//!   Lookups are limited per address.
 
 use serde::{Deserialize, Serialize};
 
-use crate::signed::SignedBody;
 use crate::tokens::HexBytes;
 
 /// The route of a personal mailbox, in the router syntax of `axum`.
@@ -224,20 +228,6 @@ pub struct PublishMailboxKey {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MailboxKeyQuery {
     pub email: String,
-}
-
-/// The mailbox key filed under an email, as a coordinator vouches for it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxKey {
-    /// The email as accounts normalize it.
-    pub email: String,
-    /// The X25519 public key messages to this person are sealed to.
-    #[serde(with = "hex")]
-    pub public_key: [u8; 32],
-}
-
-impl SignedBody for MailboxKey {
-    const CONTEXT: &'static str = "neoworks-mesh mailbox key v1";
 }
 
 #[cfg(test)]

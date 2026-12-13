@@ -14,26 +14,30 @@
 //! and pay a few milliseconds of work; a message there is known to come from
 //! that contact.
 //!
-//! Mailbox keys are found by email at a coordinator, which signs its answer.
+//! Mailbox keys are found by email, through the records in
+//! [`email_records`](crate::email_records); `publish_key` and `look_up_key`
+//! are the requests to a coordinator.
 
 use std::collections::HashSet;
 
 use futures::future::join_all;
+use mesh_core::email_record::RecordError;
 use mesh_core::mailbox::{
-    MAILBOX_KEYS_ROUTE, MailboxContents, MailboxKey, MailboxKind, PublishMailboxKey,
-    contact_address, find_work, personal_address, week_of,
+    MAILBOX_KEYS_ROUTE, MailboxContents, MailboxKind, PublishMailboxKey, contact_address,
+    find_work, personal_address, week_of,
 };
-use mesh_core::node_list::{CoordinatorList, TrustError};
-use mesh_core::sign_in::normalize_email;
-use mesh_core::signed::Signed;
+use mesh_core::node_list::CoordinatorKey;
+use mesh_core::pointer::Pointer;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{StatusCode, Url};
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 
+use crate::email_records::open_record;
 use crate::encryption::{MessageKey, open_message, seal_message};
 use crate::node_client::NodeClient;
 use crate::node_list::NodeList;
 use crate::pointers::pointer_nodes;
+use crate::sign_in::SignInError;
 
 /// The sender's one-time public key, which a sealed message starts with.
 const EPHEMERAL_KEY_BYTES: usize = 32;
@@ -54,14 +58,14 @@ pub enum MailboxKeyError {
     Unreachable(#[from] reqwest::Error),
     #[error("wrong email or password")]
     WrongPassword,
+    #[error("asking the coordinator for the salt: {0}")]
+    Salt(#[from] SignInError),
     #[error("the coordinator answered {status}: {message}")]
     Refused { status: StatusCode, message: String },
     #[error("the coordinator answered in a form this client does not understand")]
     UnexpectedAnswer,
     #[error("the mailbox key is not to be trusted: {0}")]
-    Untrusted(#[from] TrustError),
-    #[error("the coordinator answered for another email")]
-    OtherEmail,
+    Untrusted(#[from] RecordError),
     #[error("{0} is not a URL")]
     BadUrl(String),
 }
@@ -282,15 +286,18 @@ async fn read(
     messages
 }
 
-/// Files `public_key` as the mailbox key of the account `email`, proven with
-/// its `auth_key`, at `coordinator`.
+/// Has `coordinator` sign a record linking the account `email`, proven with
+/// its `auth_key`, to `public_key`, and returns the pointer that holds it.
+/// The coordinator keeps the key as well, but the record only lives on in
+/// the mesh once the device stores the pointer on nodes
+/// ([`write_pointer`](crate::pointers::write_pointer)).
 pub async fn publish_key(
     client: &NodeClient,
     coordinator: &str,
     email: &str,
     auth_key: [u8; 32],
     public_key: [u8; 32],
-) -> Result<(), MailboxKeyError> {
+) -> Result<Pointer, MailboxKeyError> {
     let request = PublishMailboxKey {
         email: email.to_string(),
         auth_key,
@@ -307,7 +314,7 @@ pub async fn publish_key(
         .send()
         .await?;
     match response.status() {
-        status if status.is_success() => Ok(()),
+        status if status.is_success() => read_pointer_answer(response).await,
         StatusCode::UNAUTHORIZED => Err(MailboxKeyError::WrongPassword),
         status => Err(MailboxKeyError::Refused {
             status,
@@ -316,13 +323,20 @@ pub async fn publish_key(
     }
 }
 
-/// The mailbox key of `email` at `coordinator`, once a coordinator on
-/// `coordinators` is found to have signed it for that email.
+/// The mailbox key of `email` according to the record `coordinator` hands
+/// out, once a coordinator in `trusted` is found to have signed it for that
+/// email, and it has not expired at `now`.
+///
+/// `coordinator` is only the one asked: a record it found in the mesh is
+/// checked against `trusted`, not believed because `coordinator` said so.
+/// `trusted` is the coordinators on the device's list and, to keep records
+/// valid while they last, those that left it recently.
 pub async fn look_up_key(
     client: &NodeClient,
     coordinator: &str,
-    coordinators: &CoordinatorList,
+    trusted: &[CoordinatorKey],
     email: &str,
+    now: u64,
 ) -> Result<[u8; 32], MailboxKeyError> {
     let base = format!("{}{MAILBOX_KEYS_ROUTE}", coordinator.trim_end_matches('/'));
     // Emails may hold characters such as `+` that a query has to escape.
@@ -335,15 +349,15 @@ pub async fn look_up_key(
             message: response.text().await.unwrap_or_default(),
         });
     }
+    let pointer = read_pointer_answer(response).await?;
+    let found = open_record(&pointer, trusted, email, now)?;
+    Ok(found.record.public_key)
+}
+
+/// The pointer a coordinator answered with.
+async fn read_pointer_answer(response: reqwest::Response) -> Result<Pointer, MailboxKeyError> {
     let body = response.bytes().await?;
-    let key: Signed<MailboxKey> =
-        serde_json::from_slice(&body).map_err(|_| MailboxKeyError::UnexpectedAnswer)?;
-    coordinators.check_signed(&key)?;
-    // A signed answer for another email would hand out someone else's key.
-    if key.body.email != normalize_email(email) {
-        return Err(MailboxKeyError::OtherEmail);
-    }
-    Ok(key.body.public_key)
+    serde_json::from_slice(&body).map_err(|_| MailboxKeyError::UnexpectedAnswer)
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::blinded_key::{self, blind_public_key};
 use crate::canonical_hex::parse_canonical_hex;
 
 /// The key a pointer's owner signs with.
@@ -81,6 +82,30 @@ impl Pointer {
             version,
             target,
             signature: signature.to_bytes(),
+        })
+    }
+
+    /// A pointer to `target` at `version`, filed under the blinded key that
+    /// `key` has for `label` ([`crate::blinded_key`]). Readers who know the
+    /// signer's public key and the label find it, but only `key` can write
+    /// there.
+    pub fn sign_blinded(
+        key: &SigningKey,
+        label: &[u8],
+        version: u64,
+        target: Vec<u8>,
+    ) -> Result<Pointer, PointerError> {
+        check_target_len(&target)?;
+        let signer = key.verifying_key().to_bytes();
+        let owner = blind_public_key(&signer, label).map_err(|_| PointerError::InvalidOwner)?;
+        let message = signed_message(&owner, version, &target);
+        let signature =
+            blinded_key::sign(key, label, &message).map_err(|_| PointerError::InvalidOwner)?;
+        Ok(Pointer {
+            owner,
+            version,
+            target,
+            signature,
         })
     }
 
